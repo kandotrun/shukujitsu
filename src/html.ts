@@ -1,13 +1,28 @@
 import { SOURCE_URL } from './sync.js';
 
 export const BASE_URL = 'https://shukujitsu.2-38.com';
+export const MCP_URL = `${BASE_URL}/mcp`;
 
 export function buildApiDirectory() {
   return {
     name: 'shukujitsu.2-38.com',
-    description: '内閣府公式「国民の祝日」CSVをJSON/CSVで配信する日本の祝日API',
+    description: '内閣府公式「国民の祝日」CSVをJSON/CSVおよびMCPで配信する日本の祝日API',
     baseUrl: BASE_URL,
+    mcpUrl: MCP_URL,
     sourceUrl: SOURCE_URL,
+    mcp: {
+      endpoint: MCP_URL,
+      transport: 'streamable-http',
+      stateless: true,
+      readOnly: true,
+      tools: [
+        'list_holidays',
+        'check_date',
+        'next_holiday',
+        'add_business_days',
+        'get_holiday_meta',
+      ],
+    },
     endpoints: [
       {
         method: 'GET',
@@ -33,6 +48,12 @@ export function buildApiDirectory() {
       },
       {
         method: 'GET',
+        path: '/v1/business-days/add',
+        description:
+          '基準日（省略時はJSTの今日）から指定営業日数（-365〜365）前後の日付を算出（?from=YYYY-MM-DD&days=3）',
+      },
+      {
+        method: 'GET',
         path: '/v1/meta',
         description: 'データ件数・収録期間・最終同期日時などのメタ情報を取得',
       },
@@ -46,6 +67,11 @@ export function buildApiDirectory() {
         path: '/health',
         description: 'ヘルスチェック',
       },
+      {
+        method: 'POST',
+        path: '/mcp',
+        description: 'ステートレス読み取り専用 Streamable HTTP MCP エンドポイント（JSON-RPC 2.0）',
+      },
     ],
   };
 }
@@ -56,7 +82,7 @@ export function renderDocsHtml(): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>shukujitsu.2-38.com — 日本の祝日API</title>
+  <title>shukujitsu.2-38.com — 日本の祝日API &amp; MCP</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -105,6 +131,15 @@ export function renderDocsHtml(): string {
       margin: 2.25rem 0 0.85rem;
       padding-bottom: 0.35rem;
       border-bottom: 1px solid var(--border);
+    }
+    h3 {
+      font-size: 0.98rem;
+      margin: 1.4rem 0 0.65rem;
+    }
+    .note {
+      font-size: 0.88rem;
+      color: var(--muted);
+      margin: 0.4rem 0 1rem;
     }
     table {
       width: 100%;
@@ -177,8 +212,8 @@ export function renderDocsHtml(): string {
 <body>
   <main>
     <header>
-      <h1><span>祝日</span>API — shukujitsu.2-38.com</h1>
-      <p class="lead">内閣府公式の「国民の祝日」CSVを毎日自動同期し、UTF-8 JSON / CSV で配信する無料・認証不要のAPIです（CORS全開放）。</p>
+      <h1><span>祝日</span>API &amp; MCP — shukujitsu.2-38.com</h1>
+      <p class="lead">内閣府公式の「国民の祝日」CSVを毎日自動同期し、UTF-8 JSON / CSV および Streamable HTTP MCP サーバーとして配信する無料・認証不要のサービスです（CORS全開放）。</p>
     </header>
 
     <section>
@@ -208,6 +243,10 @@ export function renderDocsHtml(): string {
             <td>基準日（省略時はJSTの今日）以降の直近の祝日と残り日数。<code>?from=YYYY-MM-DD</code>。</td>
           </tr>
           <tr>
+            <td><code>GET /v1/business-days/add</code></td>
+            <td>基準日（省略時はJSTの今日）から <code>days</code> 営業日（<code>-365</code>〜<code>365</code>）後／前の日付を算出。土日・内閣府祝日を除外（<code>days=0</code> は基準日をそのまま返却）。<code>?from=YYYY-MM-DD&amp;days=3</code>。</td>
+          </tr>
+          <tr>
             <td><code>GET /v1/meta</code></td>
             <td>収録件数・期間・ETag・最終同期日時などのメタ情報。</td>
           </tr>
@@ -219,8 +258,91 @@ export function renderDocsHtml(): string {
             <td><code>GET /health</code></td>
             <td>稼働状態とキャッシュ件数を返却。</td>
           </tr>
+          <tr>
+            <td><code>POST /mcp</code></td>
+            <td>ステートレス・読み取り専用の Streamable HTTP MCP サーバー（JSON-RPC 2.0）。</td>
+          </tr>
         </tbody>
       </table>
+    </section>
+
+    <section>
+      <h2>MCP サーバー（Streamable HTTP）</h2>
+      <p class="note">
+        エンドポイント: <code>${MCP_URL}</code>（ステートレス・認証不要・読み取り専用 / 対応プロトコル: <code>2024-11-05</code>, <code>2025-03-26</code>, <code>2025-06-18</code>）
+      </p>
+
+      <h3>提供ツール（すべて readOnly）</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>ツール名</th>
+            <th>主な引数</th>
+            <th>説明</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>list_holidays</code></td>
+            <td><code>year?</code>, <code>from?</code>, <code>to?</code></td>
+            <td>指定年または期間内の日本の祝日一覧を取得。</td>
+          </tr>
+          <tr>
+            <td><code>check_date</code></td>
+            <td><code>date?</code></td>
+            <td>指定日（省略時はJSTの今日）の曜日・土日・祝日・営業日を判定。</td>
+          </tr>
+          <tr>
+            <td><code>next_holiday</code></td>
+            <td><code>from?</code></td>
+            <td>基準日（省略時はJSTの今日）以降の直近の祝日と残り日数を取得。</td>
+          </tr>
+          <tr>
+            <td><code>add_business_days</code></td>
+            <td><code>days</code>, <code>from?</code></td>
+            <td>基準日から <code>days</code> 営業日（<code>-365</code>〜<code>365</code>）後／前の日付とスキップした土日・祝日を算出。<code>days=0</code> は基準日を返却。</td>
+          </tr>
+          <tr>
+            <td><code>get_holiday_meta</code></td>
+            <td>（なし）</td>
+            <td>出典 URL・件数・収録期間・ETag・最終同期日時を取得。</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>クライアント設定スニペット</h3>
+
+      <div class="example">
+        <div class="example-head">
+          <span>Claude Code</span>
+          <button class="copy-btn" type="button" data-copy="claude mcp add --transport http shukujitsu ${MCP_URL}">コピー</button>
+        </div>
+        <pre><code>claude mcp add --transport http shukujitsu ${MCP_URL}</code></pre>
+      </div>
+
+      <div class="example">
+        <div class="example-head">
+          <span>Codex</span>
+          <button class="copy-btn" type="button" data-copy="codex mcp add shukujitsu --url ${MCP_URL}">コピー</button>
+        </div>
+        <pre><code>codex mcp add shukujitsu --url ${MCP_URL}</code></pre>
+      </div>
+
+      <div class="example">
+        <div class="example-head">
+          <span>Gemini CLI</span>
+          <button class="copy-btn" type="button" data-copy="gemini mcp add --transport http shukujitsu ${MCP_URL}">コピー</button>
+        </div>
+        <pre><code>gemini mcp add --transport http shukujitsu ${MCP_URL}</code></pre>
+      </div>
+
+      <div class="example">
+        <div class="example-head">
+          <span>Orca</span>
+          <button class="copy-btn" type="button" data-copy="orca bot tools add ${MCP_URL}">コピー</button>
+        </div>
+        <pre><code>orca bot tools add ${MCP_URL}</code></pre>
+      </div>
     </section>
 
     <section>
@@ -248,6 +370,14 @@ export function renderDocsHtml(): string {
           <button class="copy-btn" type="button" data-copy="curl -s '${BASE_URL}/v1/check?date=2027-01-01'">コピー</button>
         </div>
         <pre><code>curl -s '${BASE_URL}/v1/check?date=2027-01-01'</code></pre>
+      </div>
+
+      <div class="example">
+        <div class="example-head">
+          <span>営業日加算（ゴールデンウィークを跨ぐ例）</span>
+          <button class="copy-btn" type="button" data-copy="curl -s '${BASE_URL}/v1/business-days/add?from=2026-04-28&amp;days=3'">コピー</button>
+        </div>
+        <pre><code>curl -s '${BASE_URL}/v1/business-days/add?from=2026-04-28&amp;days=3'</code></pre>
       </div>
 
       <div class="example">

@@ -1,0 +1,624 @@
+import type { Context, Hono } from 'hono';
+import { getTodayInJst, isValidIsoDate, isValidYear } from './date.js';
+import {
+  MAX_BUSINESS_DAYS,
+  MIN_BUSINESS_DAYS,
+  addBusinessDays,
+  checkDate,
+  filterHolidays,
+  getHolidayMeta,
+  getNextHoliday,
+} from './holidays.js';
+import { getHolidaysStore, type SyncOptions } from './sync.js';
+import type { Env, HolidayEntry } from './types.js';
+
+export const SUPPORTED_PROTOCOL_VERSIONS = [
+  '2024-11-05',
+  '2025-03-26',
+  '2025-06-18',
+] as const;
+
+export const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
+
+export const MCP_SERVER_INFO = {
+  name: 'shukujitsu-mcp',
+  version: '1.0.0',
+} as const;
+
+const JSONRPC_PARSE_ERROR = -32700;
+const JSONRPC_INVALID_REQUEST = -32600;
+const JSONRPC_METHOD_NOT_FOUND = -32601;
+const JSONRPC_INVALID_PARAMS = -32602;
+const JSONRPC_INTERNAL_ERROR = -32603;
+
+type JsonRpcId = string | number | null;
+
+interface JsonRpcRequest {
+  jsonrpc: '2.0';
+  id?: JsonRpcId;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+interface JsonRpcSuccessResponse {
+  jsonrpc: '2.0';
+  id: JsonRpcId;
+  result: unknown;
+}
+
+interface JsonRpcErrorResponse {
+  jsonrpc: '2.0';
+  id: JsonRpcId;
+  error: {
+    code: number;
+    message: string;
+    data?: unknown;
+  };
+}
+
+type JsonRpcResponse = JsonRpcSuccessResponse | JsonRpcErrorResponse;
+
+interface McpToolAnnotations {
+  readOnlyHint: true;
+  idempotentHint: true;
+  destructiveHint: false;
+  openWorldHint: false;
+}
+
+export interface McpToolDefinition {
+  name: string;
+  title: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  annotations: McpToolAnnotations;
+}
+
+const READ_ONLY_ANNOTATIONS: McpToolAnnotations = {
+  readOnlyHint: true,
+  idempotentHint: true,
+  destructiveHint: false,
+  openWorldHint: false,
+};
+
+export const MCP_TOOLS: readonly McpToolDefinition[] = [
+  {
+    name: 'list_holidays',
+    title: 'List Japanese Holidays',
+    description:
+      'Return official Japanese public holidays from the Cabinet Office dataset, optionally filtered by 4-digit year and/or inclusive YYYY-MM-DD date range (from/to).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        year: {
+          anyOf: [{ type: 'integer' }, { type: 'string' }],
+          description: 'Optional 4-digit calendar year (e.g. 2026 or "2026").',
+        },
+        from: {
+          type: 'string',
+          description: 'Optional inclusive start date in YYYY-MM-DD format.',
+        },
+        to: {
+          type: 'string',
+          description: 'Optional inclusive end date in YYYY-MM-DD format.',
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: 'check_date',
+    title: 'Check Japanese Date Status',
+    description:
+      'Check day of week (English and Japanese), weekend flag, official Japanese holiday status/name, and business-day status for a given YYYY-MM-DD date (defaults to today in Asia/Tokyo).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        date: {
+          type: 'string',
+          description: 'Optional date in YYYY-MM-DD format. Defaults to today in Asia/Tokyo (JST).',
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: 'next_holiday',
+    title: 'Find Next Japanese Holiday',
+    description:
+      'Find the nearest official Japanese public holiday on or after a reference YYYY-MM-DD date (defaults to today in Asia/Tokyo), including daysUntil and isToday.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        from: {
+          type: 'string',
+          description:
+            'Optional reference date in YYYY-MM-DD format. Defaults to today in Asia/Tokyo (JST).',
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: 'add_business_days',
+    title: 'Add Japanese Business Days',
+    description:
+      'Calculate the date N Japanese business days after (positive) or before (negative) a reference date (default today in Asia/Tokyo), skipping Saturdays, Sundays, and official Cabinet Office holidays. days must be an integer between -365 and 365. days = 0 returns the reference date unchanged.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        days: {
+          type: 'integer',
+          minimum: MIN_BUSINESS_DAYS,
+          maximum: MAX_BUSINESS_DAYS,
+          description:
+            'Integer number of business days to add (positive) or subtract (negative), between -365 and 365. 0 returns the reference date unchanged.',
+        },
+        from: {
+          type: 'string',
+          description:
+            'Optional reference date in YYYY-MM-DD format. Defaults to today in Asia/Tokyo (JST).',
+        },
+      },
+      required: ['days'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: 'get_holiday_meta',
+    title: 'Get Holiday Dataset Metadata',
+    description:
+      'Return metadata for the synced Cabinet Office Japanese holiday dataset: sourceUrl, etag, lastModified, syncedAt, count, minDate, and maxDate.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+];
+
+export interface McpOptions {
+  syncOptions?: SyncOptions;
+  now?: () => Date;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function negotiateProtocolVersion(requested: unknown): string {
+  if (
+    typeof requested === 'string' &&
+    (SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(requested)
+  ) {
+    return requested;
+  }
+  return DEFAULT_PROTOCOL_VERSION;
+}
+
+function jsonRpcError(
+  id: JsonRpcId,
+  code: number,
+  message: string,
+  data?: unknown,
+): JsonRpcErrorResponse {
+  return {
+    jsonrpc: '2.0',
+    id,
+    error: data !== undefined ? { code, message, data } : { code, message },
+  };
+}
+
+function toolSuccess(result: Record<string, unknown>) {
+  return {
+    content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+    structuredContent: result,
+  };
+}
+
+function toolError(message: string) {
+  return {
+    content: [{ type: 'text' as const, text: JSON.stringify({ error: message }) }],
+    isError: true,
+  };
+}
+
+async function executeTool(
+  name: string,
+  args: Record<string, unknown>,
+  env: Env,
+  options: McpOptions,
+): Promise<{ found: true; result: ReturnType<typeof toolSuccess> | ReturnType<typeof toolError> } | { found: false }> {
+  const now = options.now ?? (() => new Date());
+
+  switch (name) {
+    case 'list_holidays': {
+      let yearStr: string | undefined;
+      if (args.year !== undefined) {
+        if (typeof args.year === 'number') {
+          if (!Number.isInteger(args.year)) {
+            return {
+              found: true,
+              result: toolError('Invalid "year" argument. Expected a 4-digit year (e.g. 2026).'),
+            };
+          }
+          yearStr = String(args.year);
+        } else if (typeof args.year === 'string') {
+          yearStr = args.year;
+        } else {
+          return {
+            found: true,
+            result: toolError('Invalid "year" argument. Expected a 4-digit year (e.g. 2026).'),
+          };
+        }
+        if (!isValidYear(yearStr)) {
+          return {
+            found: true,
+            result: toolError('Invalid "year" argument. Expected a 4-digit year (e.g. 2026).'),
+          };
+        }
+      }
+
+      let from: string | undefined;
+      if (args.from !== undefined) {
+        if (typeof args.from !== 'string' || !isValidIsoDate(args.from)) {
+          return {
+            found: true,
+            result: toolError('Invalid "from" argument. Expected a valid YYYY-MM-DD date.'),
+          };
+        }
+        from = args.from;
+      }
+
+      let to: string | undefined;
+      if (args.to !== undefined) {
+        if (typeof args.to !== 'string' || !isValidIsoDate(args.to)) {
+          return {
+            found: true,
+            result: toolError('Invalid "to" argument. Expected a valid YYYY-MM-DD date.'),
+          };
+        }
+        to = args.to;
+      }
+
+      if (from !== undefined && to !== undefined && from > to) {
+        return {
+          found: true,
+          result: toolError('Invalid date range: "from" must be less than or equal to "to".'),
+        };
+      }
+
+      const store = await getHolidaysStore(env, options.syncOptions);
+      const filtered = filterHolidays(store, { year: yearStr, from, to });
+      const holidays: HolidayEntry[] = Object.entries(filtered).map(([date, holidayName]) => ({
+        date,
+        name: holidayName,
+      }));
+
+      const payload: Record<string, unknown> = {
+        count: holidays.length,
+        holidays,
+      };
+      if (yearStr !== undefined) payload.year = yearStr;
+      if (from !== undefined) payload.from = from;
+      if (to !== undefined) payload.to = to;
+
+      return { found: true, result: toolSuccess(payload) };
+    }
+
+    case 'check_date': {
+      let date: string;
+      if (args.date === undefined) {
+        date = getTodayInJst(now());
+      } else if (typeof args.date === 'string' && isValidIsoDate(args.date)) {
+        date = args.date;
+      } else {
+        return {
+          found: true,
+          result: toolError('Invalid "date" argument. Expected a valid YYYY-MM-DD date.'),
+        };
+      }
+
+      const store = await getHolidaysStore(env, options.syncOptions);
+      const checked = checkDate(store, date);
+      return { found: true, result: toolSuccess({ ...checked }) };
+    }
+
+    case 'next_holiday': {
+      let from: string;
+      if (args.from === undefined) {
+        from = getTodayInJst(now());
+      } else if (typeof args.from === 'string' && isValidIsoDate(args.from)) {
+        from = args.from;
+      } else {
+        return {
+          found: true,
+          result: toolError('Invalid "from" argument. Expected a valid YYYY-MM-DD date.'),
+        };
+      }
+
+      const store = await getHolidaysStore(env, options.syncOptions);
+      const next = getNextHoliday(store, from);
+      return { found: true, result: toolSuccess({ ...next }) };
+    }
+
+    case 'add_business_days': {
+      if (
+        typeof args.days !== 'number' ||
+        !Number.isInteger(args.days) ||
+        args.days < MIN_BUSINESS_DAYS ||
+        args.days > MAX_BUSINESS_DAYS
+      ) {
+        return {
+          found: true,
+          result: toolError(
+            `Invalid "days" argument. Expected an integer between ${MIN_BUSINESS_DAYS} and ${MAX_BUSINESS_DAYS}.`,
+          ),
+        };
+      }
+
+      let from: string;
+      if (args.from === undefined) {
+        from = getTodayInJst(now());
+      } else if (typeof args.from === 'string' && isValidIsoDate(args.from)) {
+        from = args.from;
+      } else {
+        return {
+          found: true,
+          result: toolError('Invalid "from" argument. Expected a valid YYYY-MM-DD date.'),
+        };
+      }
+
+      const store = await getHolidaysStore(env, options.syncOptions);
+      const computed = addBusinessDays(store, from, args.days);
+      return { found: true, result: toolSuccess({ ...computed }) };
+    }
+
+    case 'get_holiday_meta': {
+      const store = await getHolidaysStore(env, options.syncOptions);
+      const meta = getHolidayMeta(store);
+      return { found: true, result: toolSuccess({ ...meta }) };
+    }
+
+    default:
+      return { found: false };
+  }
+}
+
+async function handleJsonRpcMessage(
+  raw: unknown,
+  env: Env,
+  options: McpOptions,
+): Promise<{ response: JsonRpcResponse | null; negotiatedVersion?: string }> {
+  if (!isPlainObject(raw)) {
+    return {
+      response: jsonRpcError(null, JSONRPC_INVALID_REQUEST, 'Invalid Request: expected JSON object.'),
+    };
+  }
+
+  const hasId = Object.prototype.hasOwnProperty.call(raw, 'id') && raw.id !== undefined;
+  const id: JsonRpcId =
+    typeof raw.id === 'string' || typeof raw.id === 'number' || raw.id === null
+      ? raw.id
+      : null;
+
+  if (raw.jsonrpc !== '2.0' || typeof raw.method !== 'string' || raw.method.length === 0) {
+    return {
+      response: jsonRpcError(
+        id,
+        JSONRPC_INVALID_REQUEST,
+        'Invalid Request: "jsonrpc" must be "2.0" and "method" must be a non-empty string.',
+      ),
+    };
+  }
+
+  if (raw.params !== undefined && !isPlainObject(raw.params)) {
+    if (!hasId) return { response: null };
+    return {
+      response: jsonRpcError(id, JSONRPC_INVALID_PARAMS, 'Invalid params: expected an object.'),
+    };
+  }
+
+  const req: JsonRpcRequest = {
+    jsonrpc: '2.0',
+    id: hasId ? id : undefined,
+    method: raw.method,
+    params: raw.params as Record<string, unknown> | undefined,
+  };
+
+  // Notifications (no id) require 202 Accepted with empty body
+  if (req.method === 'notifications/initialized' || (!hasId && req.method.startsWith('notifications/'))) {
+    return { response: null };
+  }
+
+  if (!hasId) {
+    // Unknown notification: ignore per JSON-RPC 2.0 spec
+    return { response: null };
+  }
+
+  switch (req.method) {
+    case 'initialize': {
+      const protocolVersion = negotiateProtocolVersion(req.params?.protocolVersion);
+      return {
+        negotiatedVersion: protocolVersion,
+        response: {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            protocolVersion,
+            capabilities: {
+              tools: {},
+            },
+            serverInfo: MCP_SERVER_INFO,
+            instructions:
+              'Read-only Japanese public holiday & business-day MCP server backed by Japan Cabinet Office official data (Asia/Tokyo).',
+          },
+        },
+      };
+    }
+
+    case 'ping': {
+      return {
+        response: {
+          jsonrpc: '2.0',
+          id,
+          result: {},
+        },
+      };
+    }
+
+    case 'tools/list': {
+      return {
+        response: {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            tools: MCP_TOOLS,
+          },
+        },
+      };
+    }
+
+    case 'tools/call': {
+      const params = req.params;
+      if (!params || typeof params.name !== 'string' || params.name.length === 0) {
+        return {
+          response: jsonRpcError(
+            id,
+            JSONRPC_INVALID_PARAMS,
+            'Invalid params: "name" must be a non-empty string.',
+          ),
+        };
+      }
+
+      const rawArgs = params.arguments;
+      if (rawArgs !== undefined && !isPlainObject(rawArgs)) {
+        return {
+          response: jsonRpcError(
+            id,
+            JSONRPC_INVALID_PARAMS,
+            'Invalid params: "arguments" must be an object when provided.',
+          ),
+        };
+      }
+
+      const execution = await executeTool(params.name, rawArgs ?? {}, env, options);
+      if (!execution.found) {
+        return {
+          response: jsonRpcError(
+            id,
+            JSONRPC_INVALID_PARAMS,
+            `Unknown tool: ${params.name}`,
+          ),
+        };
+      }
+
+      return {
+        response: {
+          jsonrpc: '2.0',
+          id,
+          result: execution.result,
+        },
+      };
+    }
+
+    default: {
+      return {
+        response: jsonRpcError(
+          id,
+          JSONRPC_METHOD_NOT_FOUND,
+          `Method not found: ${req.method}`,
+        ),
+      };
+    }
+  }
+}
+
+export function mountMcpRoutes(app: Hono<{ Bindings: Env }>, options: McpOptions = {}) {
+  app.post('/mcp', async (c: Context<{ Bindings: Env }>) => {
+    c.header('Cache-Control', 'no-store');
+
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json(
+        jsonRpcError(null, JSONRPC_PARSE_ERROR, 'Parse error: Invalid JSON payload.'),
+        400,
+      );
+    }
+
+    try {
+      if (Array.isArray(body)) {
+        if (body.length === 0) {
+          return c.json(
+            jsonRpcError(null, JSONRPC_INVALID_REQUEST, 'Invalid Request: empty batch array.'),
+            400,
+          );
+        }
+
+        const responses: JsonRpcResponse[] = [];
+        let negotiatedVersion: string | undefined;
+        for (const item of body) {
+          const outcome = await handleJsonRpcMessage(item, c.env, options);
+          if (outcome.negotiatedVersion) {
+            negotiatedVersion = outcome.negotiatedVersion;
+          }
+          if (outcome.response !== null) {
+            responses.push(outcome.response);
+          }
+        }
+
+        if (negotiatedVersion) {
+          c.header('MCP-Protocol-Version', negotiatedVersion);
+        }
+
+        if (responses.length === 0) {
+          return c.body(null, 202);
+        }
+        return c.json(responses, 200);
+      }
+
+      const outcome = await handleJsonRpcMessage(body, c.env, options);
+      if (outcome.negotiatedVersion) {
+        c.header('MCP-Protocol-Version', outcome.negotiatedVersion);
+      }
+      if (outcome.response === null) {
+        return c.body(null, 202);
+      }
+
+      const status =
+        'error' in outcome.response && outcome.response.error.code === JSONRPC_INVALID_REQUEST
+          ? 400
+          : 200;
+      return c.json(outcome.response, status);
+    } catch (err) {
+      console.error('MCP handler error:', err);
+      return c.json(
+        jsonRpcError(null, JSONRPC_INTERNAL_ERROR, 'Internal error while processing MCP request.'),
+        500,
+      );
+    }
+  });
+
+  app.get('/mcp', (c: Context<{ Bindings: Env }>) => {
+    c.header('Cache-Control', 'no-store');
+    c.header('Allow', 'POST, DELETE, OPTIONS');
+    return c.json(
+      {
+        error:
+          'Method Not Allowed. This stateless Streamable HTTP MCP server does not support GET SSE streams; send JSON-RPC 2.0 requests via POST /mcp.',
+      },
+      405,
+    );
+  });
+
+  app.delete('/mcp', (c: Context<{ Bindings: Env }>) => {
+    c.header('Cache-Control', 'no-store');
+    return c.body(null, 204);
+  });
+}

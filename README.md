@@ -1,8 +1,9 @@
 # shukujitsu
 
-内閣府公式「国民の祝日」CSV（`syukujitsu.csv`）を Cloudflare Workers + Hono + KV + Cron Triggers で毎日自動同期し、UTF-8 JSON / CSV として配信する日本の祝日 API です。
+内閣府公式「国民の祝日」CSV（`syukujitsu.csv`）を Cloudflare Workers + Hono + KV + Cron Triggers で毎日自動同期し、UTF-8 JSON / CSV および Streamable HTTP MCP サーバーとして配信する日本の祝日 API です。
 
 - 本番 URL: `https://shukujitsu.2-38.com`
+- MCP エンドポイント: `https://shukujitsu.2-38.com/mcp`
 - 認証不要・CORS 全開放（`Access-Control-Allow-Origin: *`）
 
 ## エンドポイント
@@ -14,11 +15,57 @@
 | `GET` | `/v1/holidays/:year`<br>`/v1/holidays/:year.json` | 指定した西暦 4 桁の祝日一覧（例: `/v1/holidays/2026`）。`?format=array` に対応 |
 | `GET` | `/v1/check` | 指定日（省略時は `Asia/Tokyo` の今日）の曜日・土日・祝日・営業日判定（`?date=YYYY-MM-DD`） |
 | `GET` | `/v1/next` | 基準日（省略時は `Asia/Tokyo` の今日）以降の直近の祝日と残り日数（`?from=YYYY-MM-DD`） |
+| `GET` | `/v1/business-days/add` | 基準日（省略時は `Asia/Tokyo` の今日）から `days` 営業日（`-365`〜`365`）後／前の日付を算出（`?from=YYYY-MM-DD&days=3`）。土日・内閣府祝日をスキップし、`days=0` は基準日をそのまま返却 |
 | `GET` | `/v1/meta` | 収録件数・期間・ETag・Last-Modified・最終同期日時などのメタ情報 |
 | `GET` | `/v1/raw.csv` | UTF-8・ISO 日付形式（`date,name`）に変換済みの CSV |
 | `GET` | `/health` | ヘルスチェック（`{ ok, count, syncedAt }`） |
+| `POST` | `/mcp` | ステートレス・読み取り専用 Streamable HTTP MCP エンドポイント（JSON-RPC 2.0） |
 
-日付・年パラメータが不正な場合（例: `2026-02-30` や 4 桁以外の年）は HTTP `400` を返します。
+日付・年・営業日数パラメータが不正な場合（例: `2026-02-30`、4 桁以外の年、範囲外の `days`）は HTTP `400` を返します。
+
+## MCP サーバー（Streamable HTTP）
+
+AI エージェントやエディタからそのまま接続できるステートレス・読み取り専用の MCP サーバーを `https://shukujitsu.2-38.com/mcp` で公開しています（対応プロトコルバージョン: `2024-11-05` / `2025-03-26` / `2025-06-18`）。
+
+### セットアップ例
+
+**Claude Code**
+
+```bash
+claude mcp add --transport http shukujitsu https://shukujitsu.2-38.com/mcp
+```
+
+**Codex**
+
+```bash
+codex mcp add shukujitsu --url https://shukujitsu.2-38.com/mcp
+```
+
+**Gemini CLI**
+
+```bash
+gemini mcp add --transport http shukujitsu https://shukujitsu.2-38.com/mcp
+```
+
+**Orca**
+
+```bash
+orca bot tools add https://shukujitsu.2-38.com/mcp
+```
+
+### MCP ツール一覧
+
+全ツールに `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: false` アノテーションを付与しています。
+
+| ツール名 | 引数 | 説明 |
+| --- | --- | --- |
+| `list_holidays` | `year?: number \| string`, `from?: string`, `to?: string` | 指定年または期間内の日本の公式祝日一覧を返却 |
+| `check_date` | `date?: string` | 指定日（省略時は `Asia/Tokyo` の今日）の曜日・土日・祝日・営業日判定 |
+| `next_holiday` | `from?: string` | 基準日（省略時は `Asia/Tokyo` の今日）以降の直近の祝日と `daysUntil` / `isToday` を返却 |
+| `add_business_days` | `days: number`, `from?: string` | 基準日（省略時は `Asia/Tokyo` の今日）から `days` 営業日（`-365..365`）後／前の日付とスキップした土日・祝日を返却。`days = 0` は基準日をそのまま返却 |
+| `get_holiday_meta` | なし | 出典 URL・ETag・Last-Modified・最終同期日時・件数・収録期間を返却 |
+
+エージェント向けスキルドキュメントは [skills/shukujitsu-mcp/SKILL.md](skills/shukujitsu-mcp/SKILL.md) を参照してください。
 
 ## 使用例（curl）
 
@@ -32,6 +79,9 @@ curl -s 'https://shukujitsu.2-38.com/v1/holidays?from=2026-04-01&to=2026-05-31&f
 # 特定日の祝日・営業日判定
 curl -s 'https://shukujitsu.2-38.com/v1/check?date=2027-01-01'
 # => {"date":"2027-01-01","dayOfWeek":"Fri","dayOfWeekJa":"金","isWeekend":false,"isHoliday":true,"holidayName":"元日","isBusinessDay":false}
+
+# 営業日加算（土日・祝日をスキップ）
+curl -s 'https://shukujitsu.2-38.com/v1/business-days/add?from=2026-04-28&days=3'
 
 # 次の祝日を取得
 curl -s https://shukujitsu.2-38.com/v1/next
@@ -51,8 +101,9 @@ curl -s https://shukujitsu.2-38.com/v1/raw.csv | head -n 5
   - 取得件数が 500 件未満、または HTML エラーページ等の不正レスポンスを検知した場合は KV を上書きせずエラーとして保護
   - KV が空の状態で HTTP リクエストを受けた場合は自動的に初回同期を実行（コールドスタートフォールバック）
 - **キャッシュ制御**:
-  - 祝日一覧・年別・CSV・メタ情報・ドキュメント・日付明示 `/v1/check`: `public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400`
-  - 日付相対の `/v1/next`・デフォルト `/v1/check`: `public, max-age=300, s-maxage=300`
+  - 祝日一覧・年別・CSV・メタ情報・ドキュメント・日付明示 `/v1/check`・日付明示 `/v1/business-days/add`: `public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400`
+  - 日付相対の `/v1/next`・デフォルト `/v1/check`・デフォルト `/v1/business-days/add`: `public, max-age=300, s-maxage=300`
+  - `/mcp`: `no-store`
 
 ## 開発・デプロイ
 

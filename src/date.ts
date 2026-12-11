@@ -84,3 +84,13 @@ export function diffDays(fromIso: string, toIso: string): number {
   const toMs = parseIsoDateUtcMs(toIso);
   return Math.round((toMs - fromMs) / MS_PER_DAY);
 }
+
+export function formatUtcDateIso(utcMs: number): string {
+  const d = new Date(utcMs);
+  return `${String(d.getUTCFullYear()).padStart(4, '0')}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+}
+
+export function addCalendarDays(isoDate: string, deltaDays: number): string {
+  const utcMs = parseIsoDateUtcMs(isoDate);
+  return formatUtcDateIso(utcMs + deltaDays * MS_PER_DAY);
+}

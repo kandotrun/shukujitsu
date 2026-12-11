@@ -1,25 +1,25 @@
 import { Hono, type Context } from 'hono';
 import { cors } from 'hono/cors';
+import { getTodayInJst, isValidIsoDate, isValidYear } from './date.js';
 import {
-  diffDays,
-  getDayOfWeekInfo,
-  getTodayInJst,
-  isValidIsoDate,
-  isValidYear,
-} from './date.js';
+  MAX_BUSINESS_DAYS,
+  MIN_BUSINESS_DAYS,
+  addBusinessDays,
+  checkDate,
+  filterHolidays,
+  getHolidayMeta,
+  getNextHoliday,
+} from './holidays.js';
 import { buildApiDirectory, renderDocsHtml } from './html.js';
+import { mountMcpRoutes } from './mcp.js';
 import { getHolidaysStore, syncHolidays, type SyncOptions } from './sync.js';
-import type {
-  CheckResult,
-  Env,
-  HolidayEntry,
-  HolidayMeta,
-  NextHolidayResult,
-} from './types.js';
+import type { Env, HolidayEntry } from './types.js';
 
 export const CACHE_LONG =
   'public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400';
 export const CACHE_SHORT = 'public, max-age=300, s-maxage=300';
+
+const STRICT_INT_RE = /^-?\d+$/;
 
 export interface AppOptions {
   syncOptions?: SyncOptions;
@@ -64,7 +64,9 @@ export function createApp(options: AppOptions = {}) {
     '*',
     cors({
       origin: '*',
-      allowMethods: ['GET', 'HEAD', 'OPTIONS'],
+      allowMethods: ['GET', 'HEAD', 'POST', 'DELETE', 'OPTIONS'],
+      allowHeaders: ['Content-Type', 'Accept', 'Mcp-Session-Id', 'MCP-Protocol-Version'],
+      exposeHeaders: ['Mcp-Session-Id', 'MCP-Protocol-Version'],
     }),
   );
 
@@ -104,12 +106,7 @@ export function createApp(options: AppOptions = {}) {
     }
 
     const store = await getHolidaysStore(c.env, options.syncOptions);
-    const filtered: Record<string, string> = {};
-    for (const [date, name] of Object.entries(store.holidays)) {
-      if (from && date < from) continue;
-      if (to && date > to) continue;
-      filtered[date] = name;
-    }
+    const filtered = filterHolidays(store, { from, to });
 
     const formatted = formatHolidaysResponse(filtered, format);
     if (!formatted.ok) {
@@ -138,13 +135,7 @@ export function createApp(options: AppOptions = {}) {
     }
 
     const store = await getHolidaysStore(c.env, options.syncOptions);
-    const prefix = `${year}-`;
-    const filtered: Record<string, string> = {};
-    for (const [date, name] of Object.entries(store.holidays)) {
-      if (date.startsWith(prefix)) {
-        filtered[date] = name;
-      }
-    }
+    const filtered = filterHolidays(store, { year });
 
     const formatted = formatHolidaysResponse(filtered, format);
     if (!formatted.ok) {
@@ -170,18 +161,7 @@ export function createApp(options: AppOptions = {}) {
     }
 
     const store = await getHolidaysStore(c.env, options.syncOptions);
-    const { dayOfWeek, dayOfWeekJa, isWeekend } = getDayOfWeekInfo(date);
-    const holidayName = store.holidays[date] ?? null;
-    const isHoliday = holidayName !== null;
-    const result: CheckResult = {
-      date,
-      dayOfWeek,
-      dayOfWeekJa,
-      isWeekend,
-      isHoliday,
-      holidayName,
-      isBusinessDay: !isWeekend && !isHoliday,
-    };
+    const result = checkDate(store, date);
 
     c.header('Cache-Control', isExplicitDate ? CACHE_LONG : CACHE_SHORT);
     return c.json(result);
@@ -200,42 +180,57 @@ export function createApp(options: AppOptions = {}) {
     }
 
     const store = await getHolidaysStore(c.env, options.syncOptions);
-    let found: [string, string] | null = null;
-    for (const [date, name] of Object.entries(store.holidays)) {
-      if (date >= from) {
-        found = [date, name];
-        break;
-      }
-    }
+    const result = getNextHoliday(store, from);
 
     c.header('Cache-Control', CACHE_SHORT);
-    if (!found) {
-      const empty: NextHolidayResult = { from, next: null };
-      return c.json(empty);
+    return c.json(result);
+  });
+
+  app.get('/v1/business-days/add', async (c) => {
+    const fromParam = c.req.query('from');
+    const daysParam = c.req.query('days');
+    const isExplicitFrom = fromParam !== undefined;
+    const from = isExplicitFrom ? fromParam : getTodayInJst(now());
+
+    if (!isValidIsoDate(from)) {
+      c.header('Cache-Control', 'no-store');
+      return c.json(
+        { error: 'Invalid "from" parameter. Expected a valid YYYY-MM-DD date.' },
+        400,
+      );
     }
 
-    const [date, name] = found;
-    const result: NextHolidayResult = {
-      from,
-      date,
-      name,
-      daysUntil: diffDays(from, date),
-      isToday: date === from,
-    };
+    if (daysParam === undefined || !STRICT_INT_RE.test(daysParam)) {
+      c.header('Cache-Control', 'no-store');
+      return c.json(
+        {
+          error: `Invalid "days" parameter. Expected an integer between ${MIN_BUSINESS_DAYS} and ${MAX_BUSINESS_DAYS}.`,
+        },
+        400,
+      );
+    }
+
+    const days = Number(daysParam);
+    if (!Number.isInteger(days) || days < MIN_BUSINESS_DAYS || days > MAX_BUSINESS_DAYS) {
+      c.header('Cache-Control', 'no-store');
+      return c.json(
+        {
+          error: `Invalid "days" parameter. Expected an integer between ${MIN_BUSINESS_DAYS} and ${MAX_BUSINESS_DAYS}.`,
+        },
+        400,
+      );
+    }
+
+    const store = await getHolidaysStore(c.env, options.syncOptions);
+    const result = addBusinessDays(store, from, days);
+
+    c.header('Cache-Control', isExplicitFrom ? CACHE_LONG : CACHE_SHORT);
     return c.json(result);
   });
 
   app.get('/v1/meta', async (c) => {
     const store = await getHolidaysStore(c.env, options.syncOptions);
-    const meta: HolidayMeta = {
-      sourceUrl: store.sourceUrl,
-      etag: store.etag,
-      lastModified: store.lastModified,
-      syncedAt: store.syncedAt,
-      count: store.count,
-      minDate: store.minDate,
-      maxDate: store.maxDate,
-    };
+    const meta = getHolidayMeta(store);
     c.header('Cache-Control', CACHE_LONG);
     return c.json(meta);
   });
@@ -261,6 +256,11 @@ export function createApp(options: AppOptions = {}) {
       count: store.count,
       syncedAt: store.syncedAt,
     });
+  });
+
+  mountMcpRoutes(app, {
+    syncOptions: options.syncOptions,
+    now,
   });
 
   app.notFound((c) => {

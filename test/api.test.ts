@@ -21,6 +21,12 @@ describe('API endpoints', () => {
     const html = await htmlRes.text();
     expect(html).toContain('shukujitsu.2-38.com');
     expect(html).toContain('https://shukujitsu.2-38.com/v1/holidays/2026');
+    expect(html).toContain('https://shukujitsu.2-38.com/mcp');
+    expect(html).toContain('/v1/business-days/add');
+    expect(html).toContain('claude mcp add --transport http shukujitsu https://shukujitsu.2-38.com/mcp');
+    expect(html).toContain('codex mcp add shukujitsu --url https://shukujitsu.2-38.com/mcp');
+    expect(html).toContain('gemini mcp add --transport http shukujitsu https://shukujitsu.2-38.com/mcp');
+    expect(html).toContain('orca bot tools add https://shukujitsu.2-38.com/mcp');
     expect(html).toContain('内閣府');
 
     const jsonRes = await app.request(
@@ -30,9 +36,16 @@ describe('API endpoints', () => {
     );
     expect(jsonRes.status).toBe(200);
     expect(jsonRes.headers.get('content-type')).toContain('application/json');
-    const dir = (await jsonRes.json()) as { baseUrl: string; endpoints: unknown[] };
+    const dir = (await jsonRes.json()) as {
+      baseUrl: string;
+      mcpUrl: string;
+      endpoints: Array<{ path: string }>;
+    };
     expect(dir.baseUrl).toBe('https://shukujitsu.2-38.com');
-    expect(dir.endpoints.length).toBeGreaterThanOrEqual(7);
+    expect(dir.mcpUrl).toBe('https://shukujitsu.2-38.com/mcp');
+    expect(dir.endpoints.length).toBeGreaterThanOrEqual(9);
+    expect(dir.endpoints.some((e) => e.path === '/v1/business-days/add')).toBe(true);
+    expect(dir.endpoints.some((e) => e.path === '/mcp')).toBe(true);
   });
 
   it('GET /v1/holidays and /v1/holidays.json support range filtering, array format, and validation', async () => {
@@ -208,6 +221,116 @@ describe('API endpoints', () => {
     expect((await app.request('/v1/next?from=2026-02-30', {}, env)).status).toBe(400);
   });
 
+  it('GET /v1/business-days/add calculates forward, backward, zero, Golden Week, New Year, default JST, and validation', async () => {
+    const storeWithGwSubstitute = {
+      ...SAMPLE_STORE,
+      holidays: {
+        ...SAMPLE_STORE.holidays,
+        '2026-05-06': '休日',
+      },
+      count: SAMPLE_STORE.count + 1,
+    };
+    const { env } = createTestEnv(storeWithGwSubstitute);
+    const app = createApp({ now: fixedNow });
+
+    // Crossing Golden Week 2026:
+    // 2026-04-28 (Tue) + 3 business days:
+    //   skip 2026-04-29 (昭和の日)
+    //   day 1: 2026-04-30 (Thu)
+    //   day 2: 2026-05-01 (Fri)
+    //   skip 2026-05-02 (Sat), 2026-05-03 (Sun, 憲法記念日), 2026-05-04 (みどりの日), 2026-05-05 (こどもの日), 2026-05-06 (休日)
+    //   day 3: 2026-05-07 (Thu)
+    const gwRes = await app.request('/v1/business-days/add?from=2026-04-28&days=3', {}, env);
+    expect(gwRes.status).toBe(200);
+    expect(gwRes.headers.get('cache-control')).toBe(CACHE_LONG);
+    expect(await gwRes.json()).toEqual({
+      from: '2026-04-28',
+      days: 3,
+      date: '2026-05-07',
+      dayOfWeek: 'Thu',
+      dayOfWeekJa: '木',
+      skippedHolidays: [
+        { date: '2026-04-29', name: '昭和の日' },
+        { date: '2026-05-03', name: '憲法記念日' },
+        { date: '2026-05-04', name: 'みどりの日' },
+        { date: '2026-05-05', name: 'こどもの日' },
+        { date: '2026-05-06', name: '休日' },
+      ],
+      skippedWeekends: 2,
+    });
+
+    // Backward across Golden Week: 2026-05-07 - 3 business days -> 2026-04-28
+    const gwBackRes = await app.request('/v1/business-days/add?from=2026-05-07&days=-3', {}, env);
+    expect(gwBackRes.status).toBe(200);
+    expect(await gwBackRes.json()).toEqual({
+      from: '2026-05-07',
+      days: -3,
+      date: '2026-04-28',
+      dayOfWeek: 'Tue',
+      dayOfWeekJa: '火',
+      skippedHolidays: [
+        { date: '2026-04-29', name: '昭和の日' },
+        { date: '2026-05-03', name: '憲法記念日' },
+        { date: '2026-05-04', name: 'みどりの日' },
+        { date: '2026-05-05', name: 'こどもの日' },
+        { date: '2026-05-06', name: '休日' },
+      ],
+      skippedWeekends: 2,
+    });
+
+    // Crossing New Year: 2026-12-31 (Thu) + 1 -> skip 2027-01-01 (Fri, 元日), Sat 1/2, Sun 1/3 -> 2027-01-04 (Mon)
+    const nyRes = await app.request('/v1/business-days/add?from=2026-12-31&days=1', {}, env);
+    expect(nyRes.status).toBe(200);
+    expect(await nyRes.json()).toEqual({
+      from: '2026-12-31',
+      days: 1,
+      date: '2027-01-04',
+      dayOfWeek: 'Mon',
+      dayOfWeekJa: '月',
+      skippedHolidays: [{ date: '2027-01-01', name: '元日' }],
+      skippedWeekends: 2,
+    });
+
+    // days=0 returns from unchanged
+    const zeroRes = await app.request('/v1/business-days/add?from=2027-01-01&days=0', {}, env);
+    expect(zeroRes.status).toBe(200);
+    expect(await zeroRes.json()).toEqual({
+      from: '2027-01-01',
+      days: 0,
+      date: '2027-01-01',
+      dayOfWeek: 'Fri',
+      dayOfWeekJa: '金',
+      skippedHolidays: [],
+      skippedWeekends: 0,
+    });
+
+    // Default from = JST today (2026-12-11, Fri) + 1 -> skip Sat 12/12, Sun 12/13 -> 2026-12-14 (Mon)
+    const defaultFromRes = await app.request('/v1/business-days/add?days=1', {}, env);
+    expect(defaultFromRes.status).toBe(200);
+    expect(defaultFromRes.headers.get('cache-control')).toBe(CACHE_SHORT);
+    expect(await defaultFromRes.json()).toEqual({
+      from: '2026-12-11',
+      days: 1,
+      date: '2026-12-14',
+      dayOfWeek: 'Mon',
+      dayOfWeekJa: '月',
+      skippedHolidays: [],
+      skippedWeekends: 2,
+    });
+
+    // Boundaries 365 / -365 succeed
+    expect((await app.request('/v1/business-days/add?from=2026-01-05&days=365', {}, env)).status).toBe(200);
+    expect((await app.request('/v1/business-days/add?from=2027-01-05&days=-365', {}, env)).status).toBe(200);
+
+    // Invalid params -> 400
+    expect((await app.request('/v1/business-days/add', {}, env)).status).toBe(400);
+    expect((await app.request('/v1/business-days/add?days=366', {}, env)).status).toBe(400);
+    expect((await app.request('/v1/business-days/add?days=-366', {}, env)).status).toBe(400);
+    expect((await app.request('/v1/business-days/add?days=1.5', {}, env)).status).toBe(400);
+    expect((await app.request('/v1/business-days/add?days=abc', {}, env)).status).toBe(400);
+    expect((await app.request('/v1/business-days/add?from=2026-02-30&days=1', {}, env)).status).toBe(400);
+  });
+
   it('GET /v1/meta, /v1/raw.csv, /health, CORS OPTIONS, and 404 behave as specified', async () => {
     const { env } = createTestEnv(SAMPLE_STORE);
     const app = createApp({ now: fixedNow });
@@ -250,13 +373,19 @@ describe('API endpoints', () => {
         method: 'OPTIONS',
         headers: {
           Origin: 'https://example.com',
-          'Access-Control-Request-Method': 'GET',
+          'Access-Control-Request-Method': 'POST',
+          'Access-Control-Request-Headers': 'Content-Type, Mcp-Session-Id, MCP-Protocol-Version',
         },
       },
       env,
     );
     expect(optionsRes.status).toBe(204);
     expect(optionsRes.headers.get('access-control-allow-origin')).toBe('*');
+    expect(optionsRes.headers.get('access-control-allow-methods')).toContain('POST');
+    expect(optionsRes.headers.get('access-control-allow-methods')).toContain('DELETE');
+    expect(optionsRes.headers.get('access-control-allow-headers')).toContain('Mcp-Session-Id');
+    expect(optionsRes.headers.get('access-control-allow-headers')).toContain('MCP-Protocol-Version');
+    expect(optionsRes.headers.get('access-control-allow-headers')).toContain('Content-Type');
 
     const notFoundRes = await app.request('/v1/unknown', {}, env);
     expect(notFoundRes.status).toBe(404);

@@ -50,3 +50,13 @@ export type NextHolidayResult =
       from: string;
       next: null;
     };
+
+export interface AddBusinessDaysResult {
+  from: string;
+  days: number;
+  date: string;
+  dayOfWeek: 'Sun' | 'Mon' | 'Tue' | 'Wed' | 'Thu' | 'Fri' | 'Sat';
+  dayOfWeekJa: '日' | '月' | '火' | '水' | '木' | '金' | '土';
+  skippedHolidays: HolidayEntry[];
+  skippedWeekends: number;
+}

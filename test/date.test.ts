@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  addCalendarDays,
   diffDays,
   getDayOfWeekInfo,
   getTodayInJst,
@@ -66,5 +67,14 @@ describe('date helpers', () => {
     expect(diffDays('2026-12-11', '2026-12-11')).toBe(0);
     expect(diffDays('2026-12-11', '2027-01-01')).toBe(21);
     expect(diffDays('2024-02-28', '2024-03-01')).toBe(2); // leap year
+  });
+
+  it('adds and subtracts calendar days across month, year, and leap-year boundaries', () => {
+    expect(addCalendarDays('2026-12-31', 1)).toBe('2027-01-01');
+    expect(addCalendarDays('2027-01-01', -1)).toBe('2026-12-31');
+    expect(addCalendarDays('2024-02-28', 1)).toBe('2024-02-29');
+    expect(addCalendarDays('2024-02-28', 2)).toBe('2024-03-01');
+    expect(addCalendarDays('2026-02-28', 1)).toBe('2026-03-01');
+    expect(addCalendarDays('2026-05-01', 0)).toBe('2026-05-01');
   });
 });
