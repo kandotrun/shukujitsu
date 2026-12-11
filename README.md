@@ -59,7 +59,7 @@ orca bot tools add https://shukujitsu.2-38.com/mcp
 
 | ツール名 | 引数 | 説明 |
 | --- | --- | --- |
-| `list_holidays` | `year?: number \| string`, `from?: string`, `to?: string` | 指定年または期間内の日本の公式祝日一覧を返却 |
+| `list_holidays` | `year?: number \| string`, `from?: string`, `to?: string`, `all?: boolean` | 日本の公式祝日一覧をコンパクトな行形式で返却（引数省略時は今年＋来年の JST 期間、`all: true` で全期間） |
 | `check_date` | `date?: string` | 指定日（省略時は `Asia/Tokyo` の今日）の曜日・土日・祝日・営業日判定 |
 | `next_holiday` | `from?: string` | 基準日（省略時は `Asia/Tokyo` の今日）以降の直近の祝日と `daysUntil` / `isToday` を返却 |
 | `add_business_days` | `days: number`, `from?: string` | 基準日（省略時は `Asia/Tokyo` の今日）から `days` 営業日（`-365..365`）後／前の日付とスキップした土日・祝日を返却。`days = 0` は基準日をそのまま返却 |

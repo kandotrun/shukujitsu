@@ -10,7 +10,7 @@ import {
   getNextHoliday,
 } from './holidays.js';
 import { getHolidaysStore, type SyncOptions } from './sync.js';
-import type { Env, HolidayEntry } from './types.js';
+import type { Env } from './types.js';
 
 export const SUPPORTED_PROTOCOL_VERSIONS = [
   '2024-11-05',
@@ -61,13 +61,11 @@ type JsonRpcResponse = JsonRpcSuccessResponse | JsonRpcErrorResponse;
 interface McpToolAnnotations {
   readOnlyHint: true;
   idempotentHint: true;
-  destructiveHint: false;
   openWorldHint: false;
 }
 
 export interface McpToolDefinition {
   name: string;
-  title: string;
   description: string;
   inputSchema: Record<string, unknown>;
   annotations: McpToolAnnotations;
@@ -76,106 +74,65 @@ export interface McpToolDefinition {
 const READ_ONLY_ANNOTATIONS: McpToolAnnotations = {
   readOnlyHint: true,
   idempotentHint: true,
-  destructiveHint: false,
   openWorldHint: false,
 };
 
 export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'list_holidays',
-    title: 'List Japanese Holidays',
-    description:
-      'Return official Japanese public holidays from the Cabinet Office dataset, optionally filtered by 4-digit year and/or inclusive YYYY-MM-DD date range (from/to).',
+    description: 'JP holidays (default: current+next JST yr)',
     inputSchema: {
       type: 'object',
       properties: {
-        year: {
-          anyOf: [{ type: 'integer' }, { type: 'string' }],
-          description: 'Optional 4-digit calendar year (e.g. 2026 or "2026").',
-        },
-        from: {
-          type: 'string',
-          description: 'Optional inclusive start date in YYYY-MM-DD format.',
-        },
-        to: {
-          type: 'string',
-          description: 'Optional inclusive end date in YYYY-MM-DD format.',
-        },
+        year: { type: 'integer', description: 'YYYY' },
+        from: { type: 'string', description: 'YYYY-MM-DD' },
+        to: { type: 'string', description: 'YYYY-MM-DD' },
+        all: { type: 'boolean', description: 'All years' },
       },
-      additionalProperties: false,
     },
     annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: 'check_date',
-    title: 'Check Japanese Date Status',
-    description:
-      'Check day of week (English and Japanese), weekend flag, official Japanese holiday status/name, and business-day status for a given YYYY-MM-DD date (defaults to today in Asia/Tokyo).',
+    description: 'Check JP holiday, weekend & business day',
     inputSchema: {
       type: 'object',
       properties: {
-        date: {
-          type: 'string',
-          description: 'Optional date in YYYY-MM-DD format. Defaults to today in Asia/Tokyo (JST).',
-        },
+        date: { type: 'string', description: 'YYYY-MM-DD; JST today' },
       },
-      additionalProperties: false,
     },
     annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: 'next_holiday',
-    title: 'Find Next Japanese Holiday',
-    description:
-      'Find the nearest official Japanese public holiday on or after a reference YYYY-MM-DD date (defaults to today in Asia/Tokyo), including daysUntil and isToday.',
+    description: 'Next JP holiday on/after date',
     inputSchema: {
       type: 'object',
       properties: {
-        from: {
-          type: 'string',
-          description:
-            'Optional reference date in YYYY-MM-DD format. Defaults to today in Asia/Tokyo (JST).',
-        },
+        from: { type: 'string', description: 'YYYY-MM-DD; JST today' },
       },
-      additionalProperties: false,
     },
     annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: 'add_business_days',
-    title: 'Add Japanese Business Days',
-    description:
-      'Calculate the date N Japanese business days after (positive) or before (negative) a reference date (default today in Asia/Tokyo), skipping Saturdays, Sundays, and official Cabinet Office holidays. days must be an integer between -365 and 365. days = 0 returns the reference date unchanged.',
+    description: 'Add/sub JP business days (-365..365)',
     inputSchema: {
       type: 'object',
       properties: {
-        days: {
-          type: 'integer',
-          minimum: MIN_BUSINESS_DAYS,
-          maximum: MAX_BUSINESS_DAYS,
-          description:
-            'Integer number of business days to add (positive) or subtract (negative), between -365 and 365. 0 returns the reference date unchanged.',
-        },
-        from: {
-          type: 'string',
-          description:
-            'Optional reference date in YYYY-MM-DD format. Defaults to today in Asia/Tokyo (JST).',
-        },
+        days: { type: 'integer', minimum: MIN_BUSINESS_DAYS, maximum: MAX_BUSINESS_DAYS },
+        from: { type: 'string', description: 'YYYY-MM-DD; JST today' },
       },
       required: ['days'],
-      additionalProperties: false,
     },
     annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: 'get_holiday_meta',
-    title: 'Get Holiday Dataset Metadata',
-    description:
-      'Return metadata for the synced Cabinet Office Japanese holiday dataset: sourceUrl, etag, lastModified, syncedAt, count, minDate, and maxDate.',
+    description: 'Dataset metadata & date range',
     inputSchema: {
       type: 'object',
       properties: {},
-      additionalProperties: false,
     },
     annotations: READ_ONLY_ANNOTATIONS,
   },
@@ -213,11 +170,14 @@ function jsonRpcError(
   };
 }
 
-function toolSuccess(result: Record<string, unknown>) {
+function toolText(text: string) {
   return {
-    content: [{ type: 'text' as const, text: JSON.stringify(result) }],
-    structuredContent: result,
+    content: [{ type: 'text' as const, text }],
   };
+}
+
+function toolJson(result: Record<string, unknown>) {
+  return toolText(JSON.stringify(result));
 }
 
 function toolError(message: string) {
@@ -232,7 +192,7 @@ async function executeTool(
   args: Record<string, unknown>,
   env: Env,
   options: McpOptions,
-): Promise<{ found: true; result: ReturnType<typeof toolSuccess> | ReturnType<typeof toolError> } | { found: false }> {
+): Promise<{ found: true; result: ReturnType<typeof toolText> | ReturnType<typeof toolError> } | { found: false }> {
   const now = options.now ?? (() => new Date());
 
   switch (name) {
@@ -292,22 +252,54 @@ async function executeTool(
         };
       }
 
+      let includeAll = false;
+      if (args.all !== undefined) {
+        if (typeof args.all !== 'boolean') {
+          return {
+            found: true,
+            result: toolError('Invalid "all" argument. Expected a boolean.'),
+          };
+        }
+        includeAll = args.all;
+      }
+
+      const isDefaultWindow =
+        yearStr === undefined && from === undefined && to === undefined && !includeAll;
+
       const store = await getHolidaysStore(env, options.syncOptions);
-      const filtered = filterHolidays(store, { year: yearStr, from, to });
-      const holidays: HolidayEntry[] = Object.entries(filtered).map(([date, holidayName]) => ({
-        date,
-        name: holidayName,
-      }));
 
-      const payload: Record<string, unknown> = {
-        count: holidays.length,
-        holidays,
-      };
-      if (yearStr !== undefined) payload.year = yearStr;
-      if (from !== undefined) payload.from = from;
-      if (to !== undefined) payload.to = to;
+      let entries: Array<[string, string]>;
+      let header: string;
 
-      return { found: true, result: toolSuccess(payload) };
+      if (isDefaultWindow) {
+        const currentYear = Number(getTodayInJst(now()).slice(0, 4));
+        const nextYear = currentYear + 1;
+        const filtered = filterHolidays(store, {
+          from: `${currentYear}-01-01`,
+          to: `${nextYear}-12-31`,
+        });
+        entries = Object.entries(filtered);
+        header = `日本の祝日 ${currentYear}–${nextYear} (${entries.length}件 / 全収録 ${store.minDate}..${store.maxDate}; 指定: year/from/to/all:true)`;
+      } else {
+        const filtered = filterHolidays(store, { year: yearStr, from, to });
+        entries = Object.entries(filtered);
+        const scope =
+          yearStr !== undefined
+            ? from !== undefined || to !== undefined
+              ? `${yearStr} ${from ?? ''}..${to ?? ''}`
+              : yearStr
+            : from !== undefined || to !== undefined
+              ? `${from ?? ''}..${to ?? ''}`
+              : `${store.minDate}..${store.maxDate}`;
+        header = `日本の祝日 ${scope} (${entries.length}件)`;
+      }
+
+      const text =
+        entries.length > 0
+          ? [header, ...entries.map(([date, holidayName]) => `${date} ${holidayName}`)].join('\n')
+          : header;
+
+      return { found: true, result: toolText(text) };
     }
 
     case 'check_date': {
@@ -325,7 +317,7 @@ async function executeTool(
 
       const store = await getHolidaysStore(env, options.syncOptions);
       const checked = checkDate(store, date);
-      return { found: true, result: toolSuccess({ ...checked }) };
+      return { found: true, result: toolJson({ ...checked }) };
     }
 
     case 'next_holiday': {
@@ -343,7 +335,7 @@ async function executeTool(
 
       const store = await getHolidaysStore(env, options.syncOptions);
       const next = getNextHoliday(store, from);
-      return { found: true, result: toolSuccess({ ...next }) };
+      return { found: true, result: toolJson({ ...next }) };
     }
 
     case 'add_business_days': {
@@ -375,13 +367,13 @@ async function executeTool(
 
       const store = await getHolidaysStore(env, options.syncOptions);
       const computed = addBusinessDays(store, from, args.days);
-      return { found: true, result: toolSuccess({ ...computed }) };
+      return { found: true, result: toolJson({ ...computed }) };
     }
 
     case 'get_holiday_meta': {
       const store = await getHolidaysStore(env, options.syncOptions);
       const meta = getHolidayMeta(store);
-      return { found: true, result: toolSuccess({ ...meta }) };
+      return { found: true, result: toolJson({ ...meta }) };
     }
 
     default:

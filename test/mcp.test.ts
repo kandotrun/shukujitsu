@@ -6,7 +6,7 @@ import {
   SUPPORTED_PROTOCOL_VERSIONS,
 } from '../src/mcp.js';
 import type { HolidayStore } from '../src/types.js';
-import { SAMPLE_STORE, createTestEnv } from './helpers.js';
+import { SAMPLE_STORE, buildLargeShiftJisCsvBuffer, createTestEnv } from './helpers.js';
 
 interface JsonRpcResponseBody {
   jsonrpc: '2.0';
@@ -127,7 +127,7 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
     });
   });
 
-  it('tools/list exposes all 5 read-only tools with required annotations', async () => {
+  it('tools/list exposes all 5 read-only tools with required annotations and compact schema <= 1500 chars', async () => {
     const { env } = createTestEnv(SAMPLE_STORE);
     const app = createApp({ now: fixedNow });
 
@@ -140,7 +140,7 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
     const body = (await res.json()) as JsonRpcResponseBody;
     const tools = body.result?.tools as Array<{
       name: string;
-      inputSchema: Record<string, unknown>;
+      inputSchema: { type: string; properties?: Record<string, unknown> };
       annotations: Record<string, boolean>;
     }>;
 
@@ -152,6 +152,9 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
       'get_holiday_meta',
     ]);
 
+    expect(JSON.stringify(tools).length).toBeLessThanOrEqual(1500);
+    expect(tools[0]!.inputSchema.properties).toHaveProperty('all');
+
     for (const tool of tools) {
       expect(tool.annotations).toMatchObject({
         readOnlyHint: true,
@@ -162,9 +165,84 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
     }
   });
 
-  it('tools/call list_holidays supports year (number/string), from/to range, and returns isError on invalid input', async () => {
+  it('tools/call list_holidays defaults to current+next JST year, supports all/year/from/to in compact lines without structuredContent', async () => {
     const { env } = createTestEnv(SAMPLE_STORE);
     const app = createApp({ now: fixedNow });
+
+    // No args -> defaults to current JST year (2026) and next year (2027), excluding 2025-11-23
+    const defaultRes = await postMcp(app, env, {
+      jsonrpc: '2.0',
+      id: 9,
+      method: 'tools/call',
+      params: { name: 'list_holidays', arguments: {} },
+    });
+    const defaultResult = ((await defaultRes.json()) as JsonRpcResponseBody)
+      .result as unknown as ToolCallResultBody;
+    expect(defaultResult.isError).toBeUndefined();
+    expect(defaultResult.structuredContent).toBeUndefined();
+    const defaultLines = defaultResult.content[0]!.text.split('\n');
+    expect(defaultLines[0]).toBe(
+      '日本の祝日 2026–2027 (13件 / 全収録 2025-11-23..2027-01-11; 指定: year/from/to/all:true)',
+    );
+    expect(defaultLines).toHaveLength(14);
+    expect(defaultLines[1]).toBe('2026-01-01 元日');
+    expect(defaultLines[defaultLines.length - 1]).toBe('2027-01-11 成人の日');
+    expect(defaultResult.content[0]!.text).not.toContain('2025-11-23 勤労感謝の日');
+
+    // Explicit all: false -> same default 2-year window
+    const allFalseRes = await postMcp(app, env, {
+      jsonrpc: '2.0',
+      id: 91,
+      method: 'tools/call',
+      params: { name: 'list_holidays', arguments: { all: false } },
+    });
+    const allFalseResult = ((await allFalseRes.json()) as JsonRpcResponseBody)
+      .result as unknown as ToolCallResultBody;
+    expect(allFalseResult.structuredContent).toBeUndefined();
+    expect(allFalseResult.content[0]!.text).toBe(defaultResult.content[0]!.text);
+
+    // Explicit all: true -> returns full dataset including 2025-11-23
+    const allTrueRes = await postMcp(app, env, {
+      jsonrpc: '2.0',
+      id: 92,
+      method: 'tools/call',
+      params: { name: 'list_holidays', arguments: { all: true } },
+    });
+    const allTrueResult = ((await allTrueRes.json()) as JsonRpcResponseBody)
+      .result as unknown as ToolCallResultBody;
+    expect(allTrueResult.isError).toBeUndefined();
+    expect(allTrueResult.structuredContent).toBeUndefined();
+    const allTrueLines = allTrueResult.content[0]!.text.split('\n');
+    expect(allTrueLines[0]).toBe('日本の祝日 2025-11-23..2027-01-11 (14件)');
+    expect(allTrueLines).toHaveLength(15);
+    expect(allTrueLines[1]).toBe('2025-11-23 勤労感謝の日');
+    expect(allTrueLines[allTrueLines.length - 1]).toBe('2027-01-11 成人の日');
+
+    // Guard against full-history token bomb on a 1955..2027 dataset
+    const { env: largeEnv } = createTestEnv();
+    const largeCsv = buildLargeShiftJisCsvBuffer();
+    const largeApp = createApp({
+      now: fixedNow,
+      syncOptions: {
+        fetchFn: async () => new Response(largeCsv, { status: 200 }),
+        now: fixedNow,
+      },
+    });
+    const largeNoArgsRes = await postMcp(largeApp, largeEnv, {
+      jsonrpc: '2.0',
+      id: 93,
+      method: 'tools/call',
+      params: { name: 'list_holidays' },
+    });
+    const largeNoArgsResult = ((await largeNoArgsRes.json()) as JsonRpcResponseBody)
+      .result as unknown as ToolCallResultBody;
+    expect(largeNoArgsResult.structuredContent).toBeUndefined();
+    const largeText = largeNoArgsResult.content[0]!.text;
+    expect(largeText.split('\n')[0]).toBe(
+      '日本の祝日 2026–2027 (20件 / 全収録 1955-01-01..2027-11-23; 指定: year/from/to/all:true)',
+    );
+    expect(largeText.length).toBeLessThan(700);
+    expect(largeText).not.toContain('1955-01-01 元日');
 
     // By numeric year
     const numYearRes = await postMcp(app, env, {
@@ -176,16 +254,10 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
     const numYearBody = (await numYearRes.json()) as JsonRpcResponseBody;
     const numYearResult = numYearBody.result as unknown as ToolCallResultBody;
     expect(numYearResult.isError).toBeUndefined();
-    const expected2027 = {
-      year: '2027',
-      count: 2,
-      holidays: [
-        { date: '2027-01-01', name: '元日' },
-        { date: '2027-01-11', name: '成人の日' },
-      ],
-    };
-    expect(JSON.parse(numYearResult.content[0]!.text)).toEqual(expected2027);
-    expect(numYearResult.structuredContent).toEqual(expected2027);
+    expect(numYearResult.structuredContent).toBeUndefined();
+    expect(numYearResult.content[0]!.text).toBe(
+      ['日本の祝日 2027 (2件)', '2027-01-01 元日', '2027-01-11 成人の日'].join('\n'),
+    );
 
     // By string year + range
     const rangeRes = await postMcp(app, env, {
@@ -199,18 +271,28 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
     });
     const rangeBody = (await rangeRes.json()) as JsonRpcResponseBody;
     const rangeResult = rangeBody.result as unknown as ToolCallResultBody;
-    expect(rangeResult.structuredContent).toEqual({
-      year: '2026',
-      from: '2026-04-01',
-      to: '2026-05-31',
-      count: 4,
-      holidays: [
-        { date: '2026-04-29', name: '昭和の日' },
-        { date: '2026-05-03', name: '憲法記念日' },
-        { date: '2026-05-04', name: 'みどりの日' },
-        { date: '2026-05-05', name: 'こどもの日' },
-      ],
+    expect(rangeResult.structuredContent).toBeUndefined();
+    expect(rangeResult.content[0]!.text).toBe(
+      [
+        '日本の祝日 2026 2026-04-01..2026-05-31 (4件)',
+        '2026-04-29 昭和の日',
+        '2026-05-03 憲法記念日',
+        '2026-05-04 みどりの日',
+        '2026-05-05 こどもの日',
+      ].join('\n'),
+    );
+
+    // Empty result -> header only
+    const emptyRes = await postMcp(app, env, {
+      jsonrpc: '2.0',
+      id: 111,
+      method: 'tools/call',
+      params: { name: 'list_holidays', arguments: { year: 2099 } },
     });
+    const emptyResult = ((await emptyRes.json()) as JsonRpcResponseBody)
+      .result as unknown as ToolCallResultBody;
+    expect(emptyResult.structuredContent).toBeUndefined();
+    expect(emptyResult.content[0]!.text).toBe('日本の祝日 2099 (0件)');
 
     // Invalid inputs -> isError: true
     for (const badArgs of [
@@ -220,6 +302,8 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
       { from: '2026-02-30' },
       { to: 'not-a-date' },
       { from: '2026-06-01', to: '2026-05-01' },
+      { all: 'true' },
+      { all: 1 },
     ]) {
       const errRes = await postMcp(app, env, {
         jsonrpc: '2.0',
@@ -231,11 +315,12 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
       const errBody = (await errRes.json()) as JsonRpcResponseBody;
       const errResult = errBody.result as unknown as ToolCallResultBody;
       expect(errResult.isError).toBe(true);
+      expect(errResult.structuredContent).toBeUndefined();
       expect(JSON.parse(errResult.content[0]!.text)).toHaveProperty('error');
     }
   });
 
-  it('tools/call check_date checks explicit dates, defaults to JST today, and rejects invalid dates', async () => {
+  it('tools/call check_date checks explicit dates, defaults to JST today, omits structuredContent, and rejects invalid dates', async () => {
     const { env } = createTestEnv(SAMPLE_STORE);
     const app = createApp({ now: fixedNow });
 
@@ -257,8 +342,8 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
       holidayName: null,
       isBusinessDay: true,
     };
-    expect(JSON.parse(todayResult.content[0]!.text)).toEqual(expectedToday);
-    expect(todayResult.structuredContent).toEqual(expectedToday);
+    expect(todayResult.structuredContent).toBeUndefined();
+    expect(todayResult.content[0]!.text).toBe(JSON.stringify(expectedToday));
 
     // Holiday date
     const holRes = await postMcp(app, env, {
@@ -269,7 +354,8 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
     });
     const holResult = ((await holRes.json()) as JsonRpcResponseBody)
       .result as unknown as ToolCallResultBody;
-    expect(holResult.structuredContent).toEqual({
+    expect(holResult.structuredContent).toBeUndefined();
+    expect(JSON.parse(holResult.content[0]!.text)).toEqual({
       date: '2027-01-01',
       dayOfWeek: 'Fri',
       dayOfWeekJa: '金',
@@ -289,9 +375,10 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
     const badResult = ((await badRes.json()) as JsonRpcResponseBody)
       .result as unknown as ToolCallResultBody;
     expect(badResult.isError).toBe(true);
+    expect(badResult.structuredContent).toBeUndefined();
   });
 
-  it('tools/call next_holiday finds upcoming holiday, isToday, past-range null, and rejects invalid from', async () => {
+  it('tools/call next_holiday finds upcoming holiday, isToday, past-range null, omits structuredContent, and rejects invalid from', async () => {
     const { env } = createTestEnv(SAMPLE_STORE);
     const app = createApp({ now: fixedNow });
 
@@ -304,13 +391,16 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
     });
     const defaultResult = ((await defaultRes.json()) as JsonRpcResponseBody)
       .result as unknown as ToolCallResultBody;
-    expect(defaultResult.structuredContent).toEqual({
-      from: '2026-12-11',
-      date: '2027-01-01',
-      name: '元日',
-      daysUntil: 21,
-      isToday: false,
-    });
+    expect(defaultResult.structuredContent).toBeUndefined();
+    expect(defaultResult.content[0]!.text).toBe(
+      JSON.stringify({
+        from: '2026-12-11',
+        date: '2027-01-01',
+        name: '元日',
+        daysUntil: 21,
+        isToday: false,
+      }),
+    );
 
     // On holiday -> isToday: true
     const onHolidayRes = await postMcp(app, env, {
@@ -321,7 +411,8 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
     });
     const onHolidayResult = ((await onHolidayRes.json()) as JsonRpcResponseBody)
       .result as unknown as ToolCallResultBody;
-    expect(onHolidayResult.structuredContent).toEqual({
+    expect(onHolidayResult.structuredContent).toBeUndefined();
+    expect(JSON.parse(onHolidayResult.content[0]!.text)).toEqual({
       from: '2027-01-01',
       date: '2027-01-01',
       name: '元日',
@@ -338,7 +429,8 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
     });
     const noneResult = ((await noneRes.json()) as JsonRpcResponseBody)
       .result as unknown as ToolCallResultBody;
-    expect(noneResult.structuredContent).toEqual({
+    expect(noneResult.structuredContent).toBeUndefined();
+    expect(JSON.parse(noneResult.content[0]!.text)).toEqual({
       from: '2035-01-01',
       next: null,
     });
@@ -353,9 +445,10 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
     const badResult = ((await badRes.json()) as JsonRpcResponseBody)
       .result as unknown as ToolCallResultBody;
     expect(badResult.isError).toBe(true);
+    expect(badResult.structuredContent).toBeUndefined();
   });
 
-  it('tools/call add_business_days handles weekends, Golden Week, New Year, negative days, zero, and bounds', async () => {
+  it('tools/call add_business_days handles weekends, Golden Week, New Year, negative days, zero, bounds, and omits structuredContent', async () => {
     const { env } = createTestEnv(storeWithGwSubstitute);
     const app = createApp({ now: fixedNow });
 
@@ -386,8 +479,8 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
       ],
       skippedWeekends: 2,
     };
-    expect(JSON.parse(gwResult.content[0]!.text)).toEqual(expectedGw);
-    expect(gwResult.structuredContent).toEqual(expectedGw);
+    expect(gwResult.structuredContent).toBeUndefined();
+    expect(gwResult.content[0]!.text).toBe(JSON.stringify(expectedGw));
 
     // Negative days across New Year (2027-01-04 Mon - 1 -> skips Sun 1/3, Sat 1/2, Fri 1/1 元日 -> 2026-12-31 Thu)
     const nyBackRes = await postMcp(app, env, {
@@ -401,7 +494,8 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
     });
     const nyBackResult = ((await nyBackRes.json()) as JsonRpcResponseBody)
       .result as unknown as ToolCallResultBody;
-    expect(nyBackResult.structuredContent).toEqual({
+    expect(nyBackResult.structuredContent).toBeUndefined();
+    expect(JSON.parse(nyBackResult.content[0]!.text)).toEqual({
       from: '2027-01-04',
       days: -1,
       date: '2026-12-31',
@@ -423,7 +517,8 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
     });
     const fromWeekendResult = ((await fromWeekendRes.json()) as JsonRpcResponseBody)
       .result as unknown as ToolCallResultBody;
-    expect(fromWeekendResult.structuredContent).toEqual({
+    expect(fromWeekendResult.structuredContent).toBeUndefined();
+    expect(JSON.parse(fromWeekendResult.content[0]!.text)).toEqual({
       from: '2026-05-02',
       days: 1,
       date: '2026-05-07',
@@ -450,7 +545,8 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
     });
     const zeroResult = ((await zeroRes.json()) as JsonRpcResponseBody)
       .result as unknown as ToolCallResultBody;
-    expect(zeroResult.structuredContent).toEqual({
+    expect(zeroResult.structuredContent).toBeUndefined();
+    expect(JSON.parse(zeroResult.content[0]!.text)).toEqual({
       from: '2026-12-11',
       days: 0,
       date: '2026-12-11',
@@ -479,11 +575,12 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
       const badResult = ((await badRes.json()) as JsonRpcResponseBody)
         .result as unknown as ToolCallResultBody;
       expect(badResult.isError).toBe(true);
+      expect(badResult.structuredContent).toBeUndefined();
       expect(JSON.parse(badResult.content[0]!.text)).toHaveProperty('error');
     }
   });
 
-  it('tools/call get_holiday_meta returns dataset metadata', async () => {
+  it('tools/call get_holiday_meta returns compact minified JSON dataset metadata without structuredContent', async () => {
     const { env } = createTestEnv(SAMPLE_STORE);
     const app = createApp({ now: fixedNow });
 
@@ -505,8 +602,8 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
       minDate: SAMPLE_STORE.minDate,
       maxDate: SAMPLE_STORE.maxDate,
     };
-    expect(JSON.parse(result.content[0]!.text)).toEqual(expectedMeta);
-    expect(result.structuredContent).toEqual(expectedMeta);
+    expect(result.structuredContent).toBeUndefined();
+    expect(result.content[0]!.text).toBe(JSON.stringify(expectedMeta));
   });
 
   it('returns proper JSON-RPC errors, supports batches, and handles GET / DELETE / OPTIONS on /mcp', async () => {

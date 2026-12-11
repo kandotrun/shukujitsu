@@ -284,8 +284,8 @@ export function renderDocsHtml(): string {
         <tbody>
           <tr>
             <td><code>list_holidays</code></td>
-            <td><code>year?</code>, <code>from?</code>, <code>to?</code></td>
-            <td>指定年または期間内の日本の祝日一覧を取得。</td>
+            <td><code>year?</code>, <code>from?</code>, <code>to?</code>, <code>all?</code></td>
+            <td>日本の祝日一覧をコンパクトな行形式で取得（引数省略時は今年＋来年のJST期間、<code>all: true</code> で全期間）。</td>
           </tr>
           <tr>
             <td><code>check_date</code></td>

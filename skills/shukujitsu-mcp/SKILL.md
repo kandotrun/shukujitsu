@@ -32,9 +32,10 @@ orca bot tools add https://shukujitsu.2-38.com/mcp
 
 All tools are read-only (`readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: false`).
 
-1. **`list_holidays`** — List official Japanese public holidays.
-   - Arguments: `year?: number | string` (4-digit year, e.g. `2026`), `from?: string` (`YYYY-MM-DD`), `to?: string` (`YYYY-MM-DD`).
-   - Returns: `{ count, holidays: [{ date, name }], year?, from?, to? }`.
+1. **`list_holidays`** — List official Japanese public holidays in compact line format.
+   - Arguments: `year?: number | string` (4-digit year, e.g. `2026`), `from?: string` (`YYYY-MM-DD`), `to?: string` (`YYYY-MM-DD`), `all?: boolean` (default `false`; set `true` to return all years from 1955).
+   - Default window: when `year`, `from`, `to` are all omitted and `all` is not `true`, returns the current JST year and next year (`YYYY–YYYY+1`) with a 1-line header showing the full dataset range.
+   - Returns: compact plain text (`YYYY-MM-DD <holiday name>` per line with a 1-line header).
 
 2. **`check_date`** — Check whether a date is a weekend, official holiday, or Japanese business day.
    - Arguments: `date?: string` (`YYYY-MM-DD`, defaults to today in `Asia/Tokyo`).
