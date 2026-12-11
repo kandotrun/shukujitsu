@@ -1,10 +1,24 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import {
   DEFAULT_PROTOCOL_VERSION,
+  MCP_CAPABILITIES,
+  MCP_INSTRUCTIONS,
   MCP_SERVER_INFO,
   SUPPORTED_PROTOCOL_VERSIONS,
 } from '../src/mcp.js';
+import {
+  MCP_SKILLS_EXTENSION,
+  SKILL_CACHE_SCOPE,
+  SKILL_FRONTMATTER,
+  SKILL_MD,
+  SKILL_MIME_TYPE,
+  SKILL_NAME,
+  SKILL_TTL_MS,
+  SKILL_URI,
+} from '../src/skill.js';
 import type { HolidayStore } from '../src/types.js';
 import { SAMPLE_STORE, buildLargeShiftJisCsvBuffer, createTestEnv } from './helpers.js';
 
@@ -75,9 +89,20 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
       expect(body.id).toBe(`init-${version}`);
       expect(body.result).toMatchObject({
         protocolVersion: version,
-        capabilities: { tools: {} },
+        capabilities: {
+          tools: {},
+          resources: {},
+          extensions: {
+            [MCP_SKILLS_EXTENSION]: {},
+          },
+        },
         serverInfo: MCP_SERVER_INFO,
+        instructions: MCP_INSTRUCTIONS,
       });
+      expect(typeof body.result?.instructions).toBe('string');
+      expect(body.result?.instructions as string).not.toContain('\n');
+      expect(body.result?.instructions as string).toContain(SKILL_URI);
+      expect(body.result?.instructions as string).toContain('list_holidays');
     }
 
     // Unsupported version falls back to DEFAULT_PROTOCOL_VERSION (2025-03-26)
@@ -633,7 +658,7 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
     const unknownMethodRes = await postMcp(app, env, {
       jsonrpc: '2.0',
       id: 60,
-      method: 'resources/list',
+      method: 'prompts/list',
     });
     expect(unknownMethodRes.status).toBe(200);
     expect(((await unknownMethodRes.json()) as JsonRpcResponseBody).error?.code).toBe(-32601);
@@ -697,5 +722,187 @@ describe('Streamable HTTP MCP endpoint (/mcp)', () => {
     expect(optRes.headers.get('access-control-allow-headers')).toContain('Mcp-Session-Id');
     expect(optRes.headers.get('access-control-allow-headers')).toContain('MCP-Protocol-Version');
     expect(optRes.headers.get('access-control-allow-headers')).toContain('Content-Type');
+  });
+
+  it('keeps src/skill.ts SKILL_MD byte-for-byte synced with skills/shukujitsu-mcp/SKILL.md', () => {
+    const filePath = path.resolve(process.cwd(), 'skills/shukujitsu-mcp/SKILL.md');
+    const diskContent = fs.readFileSync(filePath, 'utf8');
+    expect(SKILL_MD).toBe(diskContent);
+    expect(SKILL_FRONTMATTER).toEqual({
+      name: 'shukujitsu-mcp',
+      description:
+        'Use the official Japanese public holiday and business-day MCP server at https://shukujitsu.2-38.com/mcp (backed by Japan Cabinet Office syukujitsu.csv).',
+      license: 'MIT',
+      metadata: {
+        version: '1.0.0',
+        author: 'Kan Ninomiya / kandotrun',
+      },
+    });
+  });
+
+  it('supports SEP-2640 Skills over MCP (server/discover, skills/list, skills/get, resources/list, resources/read) with verified SHA-256 digest & byte size', async () => {
+    const { env } = createTestEnv(SAMPLE_STORE);
+    const app = createApp({ now: fixedNow });
+
+    // server/discover
+    const discoverRes = await postMcp(app, env, {
+      jsonrpc: '2.0',
+      id: 200,
+      method: 'server/discover',
+    });
+    expect(discoverRes.status).toBe(200);
+    expect(((await discoverRes.json()) as JsonRpcResponseBody).result).toEqual({
+      supportedVersions: [...SUPPORTED_PROTOCOL_VERSIONS],
+      capabilities: MCP_CAPABILITIES,
+      instructions: MCP_INSTRUCTIONS,
+      ttlMs: SKILL_TTL_MS,
+      cacheScope: SKILL_CACHE_SCOPE,
+    });
+
+    // skills/list
+    const skillsListRes = await postMcp(app, env, {
+      jsonrpc: '2.0',
+      id: 201,
+      method: 'skills/list',
+    });
+    expect(skillsListRes.status).toBe(200);
+    const skillsListBody = (await skillsListRes.json()) as JsonRpcResponseBody;
+    const skillsListResult = skillsListBody.result as {
+      resultType: string;
+      skills: Array<{
+        uri: string;
+        frontmatter: Record<string, unknown>;
+        resources: Array<{ uri: string; digest: string; size: number }>;
+      }>;
+      ttlMs: number;
+      cacheScope: string;
+    };
+    expect(skillsListResult.resultType).toBe('complete');
+    expect(skillsListResult.ttlMs).toBe(3_600_000);
+    expect(skillsListResult.cacheScope).toBe('public');
+    expect(skillsListResult.skills).toHaveLength(1);
+
+    const listedSkill = skillsListResult.skills[0]!;
+    expect(listedSkill.uri).toBe(SKILL_URI);
+    expect(listedSkill.frontmatter).toEqual(SKILL_FRONTMATTER);
+    expect(listedSkill.resources).toHaveLength(1);
+    expect(listedSkill.resources[0]!.uri).toBe(SKILL_URI);
+    expect(listedSkill.resources[0]!.digest).toMatch(/^sha256:[0-9a-f]{64}$/);
+
+    // skills/get hit
+    const skillsGetHitRes = await postMcp(app, env, {
+      jsonrpc: '2.0',
+      id: 202,
+      method: 'skills/get',
+      params: { uri: SKILL_URI },
+    });
+    expect(skillsGetHitRes.status).toBe(200);
+    expect(((await skillsGetHitRes.json()) as JsonRpcResponseBody).result).toEqual({
+      resultType: 'complete',
+      skill: listedSkill,
+      ttlMs: 3_600_000,
+      cacheScope: 'public',
+    });
+
+    // skills/get miss -> -32002 with data: { uri }
+    const missingSkillUri = 'skill://shukujitsu-mcp/NONEXISTENT.md';
+    const skillsGetMissRes = await postMcp(app, env, {
+      jsonrpc: '2.0',
+      id: 203,
+      method: 'skills/get',
+      params: { uri: missingSkillUri },
+    });
+    expect(skillsGetMissRes.status).toBe(200);
+    const skillsGetMissBody = (await skillsGetMissRes.json()) as JsonRpcResponseBody;
+    expect(skillsGetMissBody.error?.code).toBe(-32002);
+    expect(skillsGetMissBody.error?.data).toEqual({ uri: missingSkillUri });
+
+    // skills/get invalid params -> -32602
+    const skillsGetBadRes = await postMcp(app, env, {
+      jsonrpc: '2.0',
+      id: 204,
+      method: 'skills/get',
+      params: {},
+    });
+    expect(skillsGetBadRes.status).toBe(200);
+    expect(((await skillsGetBadRes.json()) as JsonRpcResponseBody).error?.code).toBe(-32602);
+
+    // resources/list
+    const resourcesListRes = await postMcp(app, env, {
+      jsonrpc: '2.0',
+      id: 205,
+      method: 'resources/list',
+    });
+    expect(resourcesListRes.status).toBe(200);
+    expect(((await resourcesListRes.json()) as JsonRpcResponseBody).result).toEqual({
+      resources: [
+        {
+          uri: SKILL_URI,
+          name: SKILL_NAME,
+          description: SKILL_FRONTMATTER.description,
+          mimeType: SKILL_MIME_TYPE,
+        },
+      ],
+      ttlMs: 3_600_000,
+      cacheScope: 'public',
+    });
+
+    // resources/read hit
+    const resourcesReadHitRes = await postMcp(app, env, {
+      jsonrpc: '2.0',
+      id: 206,
+      method: 'resources/read',
+      params: { uri: SKILL_URI },
+    });
+    expect(resourcesReadHitRes.status).toBe(200);
+    const resourcesReadResult = ((await resourcesReadHitRes.json()) as JsonRpcResponseBody)
+      .result as {
+      contents: Array<{ uri: string; mimeType: string; text: string }>;
+      ttlMs: number;
+      cacheScope: string;
+    };
+    expect(resourcesReadResult).toEqual({
+      contents: [
+        {
+          uri: SKILL_URI,
+          mimeType: SKILL_MIME_TYPE,
+          text: SKILL_MD,
+        },
+      ],
+      ttlMs: 3_600_000,
+      cacheScope: 'public',
+    });
+
+    // Verify SHA-256 digest and byte size match actual resources/read UTF-8 bytes
+    const readBytes = new TextEncoder().encode(resourcesReadResult.contents[0]!.text);
+    const digestBuf = await crypto.subtle.digest('SHA-256', readBytes);
+    const expectedDigest = `sha256:${Array.from(new Uint8Array(digestBuf), (b) =>
+      b.toString(16).padStart(2, '0'),
+    ).join('')}`;
+    expect(listedSkill.resources[0]!.size).toBe(readBytes.byteLength);
+    expect(listedSkill.resources[0]!.digest).toBe(expectedDigest);
+
+    // resources/read miss -> -32002 with data: { uri }
+    const missingResourceUri = 'skill://unknown/SKILL.md';
+    const resourcesReadMissRes = await postMcp(app, env, {
+      jsonrpc: '2.0',
+      id: 207,
+      method: 'resources/read',
+      params: { uri: missingResourceUri },
+    });
+    expect(resourcesReadMissRes.status).toBe(200);
+    const resourcesReadMissBody = (await resourcesReadMissRes.json()) as JsonRpcResponseBody;
+    expect(resourcesReadMissBody.error?.code).toBe(-32002);
+    expect(resourcesReadMissBody.error?.data).toEqual({ uri: missingResourceUri });
+
+    // resources/read invalid params -> -32602
+    const resourcesReadBadRes = await postMcp(app, env, {
+      jsonrpc: '2.0',
+      id: 208,
+      method: 'resources/read',
+      params: {},
+    });
+    expect(resourcesReadBadRes.status).toBe(200);
+    expect(((await resourcesReadBadRes.json()) as JsonRpcResponseBody).error?.code).toBe(-32602);
   });
 });

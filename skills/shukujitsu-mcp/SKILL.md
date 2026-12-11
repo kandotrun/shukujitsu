@@ -1,6 +1,10 @@
 ---
 name: shukujitsu-mcp
 description: Use the official Japanese public holiday and business-day MCP server at https://shukujitsu.2-38.com/mcp (backed by Japan Cabinet Office syukujitsu.csv).
+license: MIT
+metadata:
+  version: "1.0.0"
+  author: "Kan Ninomiya / kandotrun"
 ---
 
 # shukujitsu-mcp
@@ -8,7 +12,10 @@ description: Use the official Japanese public holiday and business-day MCP serve
 Stateless, read-only Streamable HTTP MCP server for official Japanese public holidays ("国民の祝日") and Japanese business-day calculations, synced daily from Japan's Cabinet Office CSV.
 
 - **MCP Endpoint**: `https://shukujitsu.2-38.com/mcp`
+- **Skill Document**: `https://shukujitsu.2-38.com/skill.md` (`skill://shukujitsu-mcp/SKILL.md`)
+- **MCP Discovery**: `https://shukujitsu.2-38.com/.well-known/mcp.json`
 - **Transport**: Streamable HTTP (stateless JSON-RPC 2.0, no authentication required)
+- **Extensions**: `io.modelcontextprotocol/skills` (SEP-2640)
 - **Supported MCP Protocol Versions**: `2024-11-05`, `2025-03-26` (default), `2025-06-18`
 - **Default Timezone**: `Asia/Tokyo` (JST, UTC+9)
 
@@ -26,6 +33,9 @@ gemini mcp add --transport http shukujitsu https://shukujitsu.2-38.com/mcp
 
 # Orca
 orca bot tools add https://shukujitsu.2-38.com/mcp
+
+# Agent Skill (skills CLI)
+npx skills add kandotrun/shukujitsu
 ```
 
 ## Available Tools

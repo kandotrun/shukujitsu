@@ -4,6 +4,8 @@
 
 - 本番 URL: `https://shukujitsu.2-38.com`
 - MCP エンドポイント: `https://shukujitsu.2-38.com/mcp`
+- スキル定義: `https://shukujitsu.2-38.com/skill.md`（MCP URI: `skill://shukujitsu-mcp/SKILL.md`）
+- MCP ディスカバリ: `https://shukujitsu.2-38.com/.well-known/mcp.json`
 - 認証不要・CORS 全開放（`Access-Control-Allow-Origin: *`）
 
 ## エンドポイント
@@ -19,7 +21,9 @@
 | `GET` | `/v1/meta` | 収録件数・期間・ETag・Last-Modified・最終同期日時などのメタ情報 |
 | `GET` | `/v1/raw.csv` | UTF-8・ISO 日付形式（`date,name`）に変換済みの CSV |
 | `GET` | `/health` | ヘルスチェック（`{ ok, count, syncedAt }`） |
-| `POST` | `/mcp` | ステートレス・読み取り専用 Streamable HTTP MCP エンドポイント（JSON-RPC 2.0） |
+| `POST` | `/mcp` | ステートレス・読み取り専用 Streamable HTTP MCP エンドポイント（JSON-RPC 2.0 / `io.modelcontextprotocol/skills` SEP-2640 対応） |
+| `GET` | `/skill.md`<br>`/SKILL.md` | AI エージェント向けスキルドキュメント（`text/markdown; charset=utf-8`） |
+| `GET` | `/.well-known/mcp.json` | MCP サーバー・スキルディスカバリメタデータ（JSON） |
 
 日付・年・営業日数パラメータが不正な場合（例: `2026-02-30`、4 桁以外の年、範囲外の `days`）は HTTP `400` を返します。
 
@@ -65,7 +69,27 @@ orca bot tools add https://shukujitsu.2-38.com/mcp
 | `add_business_days` | `days: number`, `from?: string` | 基準日（省略時は `Asia/Tokyo` の今日）から `days` 営業日（`-365..365`）後／前の日付とスキップした土日・祝日を返却。`days = 0` は基準日をそのまま返却 |
 | `get_holiday_meta` | なし | 出典 URL・ETag・Last-Modified・最終同期日時・件数・収録期間を返却 |
 
-エージェント向けスキルドキュメントは [skills/shukujitsu-mcp/SKILL.md](skills/shukujitsu-mcp/SKILL.md) を参照してください。
+### Skills over MCP（SEP-2640）& エージェント導入
+
+本 MCP サーバーは公式 Skills over MCP 拡張（`io.modelcontextprotocol/skills` / SEP-2640）に対応しています。
+
+- `initialize` の `capabilities` で `resources: {}` および `extensions["io.modelcontextprotocol/skills"]: {}` を公開
+- `skills/list`・`skills/get`・`resources/list`・`resources/read`・`server/discover` により `skill://shukujitsu-mcp/SKILL.md`（SHA-256 ダイジェスト・UTF-8 バイトサイズ付き）を配信
+- HTTP からも `GET https://shukujitsu.2-38.com/skill.md`（`/SKILL.md` エイリアス）および `GET https://shukujitsu.2-38.com/.well-known/mcp.json` で取得可能
+
+**Skills CLI で追加**
+
+```bash
+npx skills add kandotrun/shukujitsu
+```
+
+**AI エージェント向けインストールプロンプト**
+
+```text
+https://shukujitsu.2-38.com/skill.md を読んで、日本の祝日・営業日判定用 MCP サーバー（https://shukujitsu.2-38.com/mcp）を設定して使えるようにしてください。
+```
+
+エージェント向けスキルドキュメントの原本は [skills/shukujitsu-mcp/SKILL.md](skills/shukujitsu-mcp/SKILL.md) です。
 
 ## 使用例（curl）
 
@@ -102,6 +126,7 @@ curl -s https://shukujitsu.2-38.com/v1/raw.csv | head -n 5
   - KV が空の状態で HTTP リクエストを受けた場合は自動的に初回同期を実行（コールドスタートフォールバック）
 - **キャッシュ制御**:
   - 祝日一覧・年別・CSV・メタ情報・ドキュメント・日付明示 `/v1/check`・日付明示 `/v1/business-days/add`: `public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400`
+  - `/skill.md`・`/SKILL.md`・`/.well-known/mcp.json`: `public, max-age=3600, s-maxage=86400`
   - 日付相対の `/v1/next`・デフォルト `/v1/check`・デフォルト `/v1/business-days/add`: `public, max-age=300, s-maxage=300`
   - `/mcp`: `no-store`
 

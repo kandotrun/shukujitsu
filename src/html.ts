@@ -1,7 +1,39 @@
+import { MCP_TOOLS } from './mcp.js';
+import {
+  MCP_SKILLS_EXTENSION,
+  SKILL_FRONTMATTER,
+  SKILL_NAME,
+  SKILL_URI,
+} from './skill.js';
 import { SOURCE_URL } from './sync.js';
 
 export const BASE_URL = 'https://shukujitsu.2-38.com';
 export const MCP_URL = `${BASE_URL}/mcp`;
+export const SKILL_URL = `${BASE_URL}/skill.md`;
+export const WELL_KNOWN_MCP_URL = `${BASE_URL}/.well-known/mcp.json`;
+export const REPOSITORY_URL = 'https://github.com/kandotrun/shukujitsu';
+export const AGENT_INSTALL_PROMPT = `https://shukujitsu.2-38.com/skill.md を読んで、日本の祝日・営業日判定用 MCP サーバー（https://shukujitsu.2-38.com/mcp）を設定して使えるようにしてください。`;
+
+export function buildWellKnownMcp() {
+  return {
+    name: SKILL_NAME,
+    description: SKILL_FRONTMATTER.description,
+    endpoint: MCP_URL,
+    transport: 'streamable-http',
+    auth: 'none',
+    readOnly: true,
+    extensions: [MCP_SKILLS_EXTENSION],
+    skills: [
+      {
+        name: SKILL_NAME,
+        uri: SKILL_URI,
+        url: SKILL_URL,
+      },
+    ],
+    repository: REPOSITORY_URL,
+    tools: MCP_TOOLS.map((tool) => tool.name),
+  };
+}
 
 export function buildApiDirectory() {
   return {
@@ -9,19 +41,23 @@ export function buildApiDirectory() {
     description: '内閣府公式「国民の祝日」CSVをJSON/CSVおよびMCPで配信する日本の祝日API',
     baseUrl: BASE_URL,
     mcpUrl: MCP_URL,
+    skillUrl: SKILL_URL,
+    wellKnownMcpUrl: WELL_KNOWN_MCP_URL,
     sourceUrl: SOURCE_URL,
     mcp: {
       endpoint: MCP_URL,
       transport: 'streamable-http',
       stateless: true,
       readOnly: true,
-      tools: [
-        'list_holidays',
-        'check_date',
-        'next_holiday',
-        'add_business_days',
-        'get_holiday_meta',
+      extensions: [MCP_SKILLS_EXTENSION],
+      skills: [
+        {
+          name: SKILL_NAME,
+          uri: SKILL_URI,
+          url: SKILL_URL,
+        },
       ],
+      tools: MCP_TOOLS.map((tool) => tool.name),
     },
     endpoints: [
       {
@@ -70,7 +106,19 @@ export function buildApiDirectory() {
       {
         method: 'POST',
         path: '/mcp',
-        description: 'ステートレス読み取り専用 Streamable HTTP MCP エンドポイント（JSON-RPC 2.0）',
+        description:
+          'ステートレス読み取り専用 Streamable HTTP MCP エンドポイント（JSON-RPC 2.0 / SEP-2640 Skills over MCP 対応）',
+      },
+      {
+        method: 'GET',
+        path: '/skill.md',
+        aliases: ['/SKILL.md'],
+        description: 'AI エージェント向けスキルドキュメント（text/markdown）',
+      },
+      {
+        method: 'GET',
+        path: '/.well-known/mcp.json',
+        description: 'MCP サーバー・スキルディスカバリメタデータ（JSON）',
       },
     ],
   };
@@ -260,7 +308,15 @@ export function renderDocsHtml(): string {
           </tr>
           <tr>
             <td><code>POST /mcp</code></td>
-            <td>ステートレス・読み取り専用の Streamable HTTP MCP サーバー（JSON-RPC 2.0）。</td>
+            <td>ステートレス・読み取り専用の Streamable HTTP MCP サーバー（JSON-RPC 2.0 / <code>io.modelcontextprotocol/skills</code> SEP-2640 対応）。</td>
+          </tr>
+          <tr>
+            <td><code>GET /skill.md</code><br /><code>GET /SKILL.md</code></td>
+            <td>AI エージェント向けのスキル定義ファイル（<code>text/markdown</code>、<code>skill://shukujitsu-mcp/SKILL.md</code> と同一内容）。</td>
+          </tr>
+          <tr>
+            <td><code>GET /.well-known/mcp.json</code></td>
+            <td>MCP サーバーおよび Skills ディスカバリ用のメタデータ JSON。</td>
           </tr>
         </tbody>
       </table>
@@ -342,6 +398,27 @@ export function renderDocsHtml(): string {
           <button class="copy-btn" type="button" data-copy="orca bot tools add ${MCP_URL}">コピー</button>
         </div>
         <pre><code>orca bot tools add ${MCP_URL}</code></pre>
+      </div>
+
+      <h3>Skills over MCP（SEP-2640）&amp; エージェント導入</h3>
+      <p class="note">
+        公式拡張 <code>${MCP_SKILLS_EXTENSION}</code>（SEP-2640）に対応しており、<code>skills/list</code>・<code>skills/get</code>・<code>resources/list</code>・<code>resources/read</code>・<code>server/discover</code> 経由で <code>${SKILL_URI}</code> を取得できます。HTTP でも <a href="/skill.md"><code>GET /skill.md</code></a> と <a href="/.well-known/mcp.json"><code>GET /.well-known/mcp.json</code></a> を配信しています。
+      </p>
+
+      <div class="example">
+        <div class="example-head">
+          <span>Skills CLI でインストール</span>
+          <button class="copy-btn" type="button" data-copy="npx skills add kandotrun/shukujitsu">コピー</button>
+        </div>
+        <pre><code>npx skills add kandotrun/shukujitsu</code></pre>
+      </div>
+
+      <div class="example">
+        <div class="example-head">
+          <span>AI エージェント向けインストールプロンプト</span>
+          <button class="copy-btn" type="button" data-copy="${AGENT_INSTALL_PROMPT}">コピー</button>
+        </div>
+        <pre><code>${AGENT_INSTALL_PROMPT}</code></pre>
       </div>
     </section>
 

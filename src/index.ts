@@ -10,13 +10,15 @@ import {
   getHolidayMeta,
   getNextHoliday,
 } from './holidays.js';
-import { buildApiDirectory, renderDocsHtml } from './html.js';
+import { buildApiDirectory, buildWellKnownMcp, renderDocsHtml } from './html.js';
 import { mountMcpRoutes } from './mcp.js';
+import { SKILL_MD } from './skill.js';
 import { getHolidaysStore, syncHolidays, type SyncOptions } from './sync.js';
 import type { Env, HolidayEntry } from './types.js';
 
 export const CACHE_LONG =
   'public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400';
+export const CACHE_SKILL = 'public, max-age=3600, s-maxage=86400';
 export const CACHE_SHORT = 'public, max-age=300, s-maxage=300';
 
 const STRICT_INT_RE = /^-?\d+$/;
@@ -76,6 +78,21 @@ export function createApp(options: AppOptions = {}) {
       return c.json(buildApiDirectory());
     }
     return c.html(renderDocsHtml());
+  });
+
+  const handleSkillMd = (c: Context<{ Bindings: Env }>) => {
+    return c.body(SKILL_MD, 200, {
+      'Content-Type': 'text/markdown; charset=utf-8',
+      'Cache-Control': CACHE_SKILL,
+    });
+  };
+
+  app.get('/skill.md', handleSkillMd);
+  app.get('/SKILL.md', handleSkillMd);
+
+  app.get('/.well-known/mcp.json', (c) => {
+    c.header('Cache-Control', CACHE_SKILL);
+    return c.json(buildWellKnownMcp());
   });
 
   const handleHolidaysList = async (c: Context<{ Bindings: Env }>) => {

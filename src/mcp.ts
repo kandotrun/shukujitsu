@@ -9,6 +9,17 @@ import {
   getHolidayMeta,
   getNextHoliday,
 } from './holidays.js';
+import {
+  MCP_SKILLS_EXTENSION,
+  SKILL_CACHE_SCOPE,
+  SKILL_FRONTMATTER,
+  SKILL_MD,
+  SKILL_MIME_TYPE,
+  SKILL_NAME,
+  SKILL_TTL_MS,
+  SKILL_URI,
+  getSkillDescriptor,
+} from './skill.js';
 import { getHolidaysStore, type SyncOptions } from './sync.js';
 import type { Env } from './types.js';
 
@@ -25,11 +36,23 @@ export const MCP_SERVER_INFO = {
   version: '1.0.0',
 } as const;
 
+export const MCP_CAPABILITIES = {
+  tools: {},
+  resources: {},
+  extensions: {
+    [MCP_SKILLS_EXTENSION]: {},
+  },
+} as const;
+
+export const MCP_INSTRUCTIONS =
+  `Japanese public holiday & business-day MCP server (Asia/Tokyo); see ${SKILL_URI} (list_holidays defaults to current+next JST year).`;
+
 const JSONRPC_PARSE_ERROR = -32700;
 const JSONRPC_INVALID_REQUEST = -32600;
 const JSONRPC_METHOD_NOT_FOUND = -32601;
 const JSONRPC_INVALID_PARAMS = -32602;
 const JSONRPC_INTERNAL_ERROR = -32603;
+const JSONRPC_RESOURCE_NOT_FOUND = -32002;
 
 type JsonRpcId = string | number | null;
 
@@ -442,12 +465,25 @@ async function handleJsonRpcMessage(
           id,
           result: {
             protocolVersion,
-            capabilities: {
-              tools: {},
-            },
+            capabilities: MCP_CAPABILITIES,
             serverInfo: MCP_SERVER_INFO,
-            instructions:
-              'Read-only Japanese public holiday & business-day MCP server backed by Japan Cabinet Office official data (Asia/Tokyo).',
+            instructions: MCP_INSTRUCTIONS,
+          },
+        },
+      };
+    }
+
+    case 'server/discover': {
+      return {
+        response: {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            supportedVersions: SUPPORTED_PROTOCOL_VERSIONS,
+            capabilities: MCP_CAPABILITIES,
+            instructions: MCP_INSTRUCTIONS,
+            ttlMs: SKILL_TTL_MS,
+            cacheScope: SKILL_CACHE_SCOPE,
           },
         },
       };
@@ -459,6 +495,123 @@ async function handleJsonRpcMessage(
           jsonrpc: '2.0',
           id,
           result: {},
+        },
+      };
+    }
+
+    case 'skills/list': {
+      const skill = await getSkillDescriptor();
+      return {
+        response: {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            resultType: 'complete',
+            skills: [skill],
+            ttlMs: SKILL_TTL_MS,
+            cacheScope: SKILL_CACHE_SCOPE,
+          },
+        },
+      };
+    }
+
+    case 'skills/get': {
+      const params = req.params;
+      if (!params || typeof params.uri !== 'string' || params.uri.length === 0) {
+        return {
+          response: jsonRpcError(
+            id,
+            JSONRPC_INVALID_PARAMS,
+            'Invalid params: "uri" must be a non-empty string.',
+          ),
+        };
+      }
+
+      if (params.uri !== SKILL_URI) {
+        return {
+          response: jsonRpcError(
+            id,
+            JSONRPC_RESOURCE_NOT_FOUND,
+            `Skill not found: ${params.uri}`,
+            { uri: params.uri },
+          ),
+        };
+      }
+
+      const skill = await getSkillDescriptor();
+      return {
+        response: {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            resultType: 'complete',
+            skill,
+            ttlMs: SKILL_TTL_MS,
+            cacheScope: SKILL_CACHE_SCOPE,
+          },
+        },
+      };
+    }
+
+    case 'resources/list': {
+      return {
+        response: {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            resources: [
+              {
+                uri: SKILL_URI,
+                name: SKILL_NAME,
+                description: SKILL_FRONTMATTER.description,
+                mimeType: SKILL_MIME_TYPE,
+              },
+            ],
+            ttlMs: SKILL_TTL_MS,
+            cacheScope: SKILL_CACHE_SCOPE,
+          },
+        },
+      };
+    }
+
+    case 'resources/read': {
+      const params = req.params;
+      if (!params || typeof params.uri !== 'string' || params.uri.length === 0) {
+        return {
+          response: jsonRpcError(
+            id,
+            JSONRPC_INVALID_PARAMS,
+            'Invalid params: "uri" must be a non-empty string.',
+          ),
+        };
+      }
+
+      if (params.uri !== SKILL_URI) {
+        return {
+          response: jsonRpcError(
+            id,
+            JSONRPC_RESOURCE_NOT_FOUND,
+            `Resource not found: ${params.uri}`,
+            { uri: params.uri },
+          ),
+        };
+      }
+
+      return {
+        response: {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            contents: [
+              {
+                uri: SKILL_URI,
+                mimeType: SKILL_MIME_TYPE,
+                text: SKILL_MD,
+              },
+            ],
+            ttlMs: SKILL_TTL_MS,
+            cacheScope: SKILL_CACHE_SCOPE,
+          },
         },
       };
     }

@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import worker, { CACHE_LONG, CACHE_SHORT, createApp } from '../src/index.js';
+import { AGENT_INSTALL_PROMPT } from '../src/html.js';
+import worker, { CACHE_LONG, CACHE_SHORT, CACHE_SKILL, createApp } from '../src/index.js';
+import { MCP_SKILLS_EXTENSION, SKILL_FRONTMATTER, SKILL_MD, SKILL_URI } from '../src/skill.js';
 import {
   SAMPLE_STORE,
   buildLargeShiftJisCsvBuffer,
@@ -27,6 +29,11 @@ describe('API endpoints', () => {
     expect(html).toContain('codex mcp add shukujitsu --url https://shukujitsu.2-38.com/mcp');
     expect(html).toContain('gemini mcp add --transport http shukujitsu https://shukujitsu.2-38.com/mcp');
     expect(html).toContain('orca bot tools add https://shukujitsu.2-38.com/mcp');
+    expect(html).toContain('SEP-2640');
+    expect(html).toContain('/skill.md');
+    expect(html).toContain('/.well-known/mcp.json');
+    expect(html).toContain('npx skills add kandotrun/shukujitsu');
+    expect(html).toContain(AGENT_INSTALL_PROMPT);
     expect(html).toContain('内閣府');
 
     const jsonRes = await app.request(
@@ -39,13 +46,64 @@ describe('API endpoints', () => {
     const dir = (await jsonRes.json()) as {
       baseUrl: string;
       mcpUrl: string;
+      skillUrl: string;
+      wellKnownMcpUrl: string;
       endpoints: Array<{ path: string }>;
     };
     expect(dir.baseUrl).toBe('https://shukujitsu.2-38.com');
     expect(dir.mcpUrl).toBe('https://shukujitsu.2-38.com/mcp');
-    expect(dir.endpoints.length).toBeGreaterThanOrEqual(9);
+    expect(dir.skillUrl).toBe('https://shukujitsu.2-38.com/skill.md');
+    expect(dir.wellKnownMcpUrl).toBe('https://shukujitsu.2-38.com/.well-known/mcp.json');
+    expect(dir.endpoints.length).toBeGreaterThanOrEqual(11);
     expect(dir.endpoints.some((e) => e.path === '/v1/business-days/add')).toBe(true);
     expect(dir.endpoints.some((e) => e.path === '/mcp')).toBe(true);
+    expect(dir.endpoints.some((e) => e.path === '/skill.md')).toBe(true);
+    expect(dir.endpoints.some((e) => e.path === '/.well-known/mcp.json')).toBe(true);
+  });
+
+  it('GET /skill.md, GET /SKILL.md, and GET /.well-known/mcp.json serve exact skill bytes and discovery metadata', async () => {
+    const { env } = createTestEnv(SAMPLE_STORE);
+    const app = createApp({ now: fixedNow });
+
+    for (const skillPath of ['/skill.md', '/SKILL.md']) {
+      const res = await app.request(skillPath, {}, env);
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toBe('text/markdown; charset=utf-8');
+      expect(res.headers.get('cache-control')).toBe(CACHE_SKILL);
+      expect(res.headers.get('cache-control')).toBe('public, max-age=3600, s-maxage=86400');
+      expect(res.headers.get('access-control-allow-origin')).toBe('*');
+      expect(await res.text()).toBe(SKILL_MD);
+    }
+
+    const wellKnownRes = await app.request('/.well-known/mcp.json', {}, env);
+    expect(wellKnownRes.status).toBe(200);
+    expect(wellKnownRes.headers.get('content-type')).toContain('application/json');
+    expect(wellKnownRes.headers.get('cache-control')).toBe('public, max-age=3600, s-maxage=86400');
+    expect(wellKnownRes.headers.get('access-control-allow-origin')).toBe('*');
+    expect(await wellKnownRes.json()).toEqual({
+      name: 'shukujitsu-mcp',
+      description: SKILL_FRONTMATTER.description,
+      endpoint: 'https://shukujitsu.2-38.com/mcp',
+      transport: 'streamable-http',
+      auth: 'none',
+      readOnly: true,
+      extensions: [MCP_SKILLS_EXTENSION],
+      skills: [
+        {
+          name: 'shukujitsu-mcp',
+          uri: SKILL_URI,
+          url: 'https://shukujitsu.2-38.com/skill.md',
+        },
+      ],
+      repository: 'https://github.com/kandotrun/shukujitsu',
+      tools: [
+        'list_holidays',
+        'check_date',
+        'next_holiday',
+        'add_business_days',
+        'get_holiday_meta',
+      ],
+    });
   });
 
   it('GET /v1/holidays and /v1/holidays.json support range filtering, array format, and validation', async () => {
